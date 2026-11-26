@@ -32,6 +32,7 @@ function fixture(command = 'terraform plan') {
   const comments = [];
   const labels = [];
   const failures = [];
+  const errors = [];
   const state = {
     pr: {
       number: 7, state: 'open', draft: false, user: { login: 'author' },
@@ -39,7 +40,7 @@ function fixture(command = 'terraform plan') {
       base: { ref: 'main', sha: base, repo: { full_name: fullName } }
     },
     main: base, permissions: { author: 'write', commenter: 'maintain' },
-    comparison: 'ahead', locks: [],
+    comparison: 'ahead', locks: [], existingComments: [],
     statuses: [{
       context: 'Terraform plan', state: 'success', target_url: runUrl,
       creator: { login: 'github-actions[bot]' }
@@ -102,6 +103,11 @@ function fixture(command = 'terraform plan') {
           requirePullRequestWrite();
           comments.push(value);
         },
+        listComments: async () => ({ data: state.existingComments }),
+        updateComment: async (value) => {
+          requirePullRequestWrite();
+          comments.push(value);
+        },
         listLabelsOnIssue: async () => ({ data: [{ name: 'terraform-platform-lock' }] }),
         removeLabel: async (value) => {
           requirePullRequestWrite();
@@ -127,20 +133,19 @@ function fixture(command = 'terraform plan') {
   };
   const core = {
     setOutput: (key, value) => { outputs[key] = value; },
-    setFailed: (message) => { failures.push(message); }
+    setFailed: (message) => { failures.push(message); },
+    error: (message) => { errors.push(message); }
   };
-  return { state, context, github, core, outputs, writes, comments, labels, failures };
+  return { state, context, github, core, outputs, writes, comments, labels, failures, errors };
 }
 
 async function script(name, f) {
-  const step = steps.find(item => item.name === name) ||
-    workflow.jobs.admission.steps.find(item => item.name === name) ||
-    workflow.jobs['release-lock'].steps.find(item => item.name === name);
+  const step = Object.values(workflow.jobs).flatMap(job => job.steps).find(item => item.name === name);
   assert.ok(step?.with?.script, `Missing script: ${name}`);
   const job = Object.values(workflow.jobs).find(item => item.steps.includes(step));
   f.state.tokenPermissions = job.permissions;
   return new AsyncFunction('github', 'context', 'core', 'require', step.with.script)(
-    f.github, f.context, f.core, require
+    f.github, f.context, f.core, f.require || require
   );
 }
 
@@ -161,7 +166,13 @@ function withEnv(env, callback) {
 const authorize = 'Authorize command and reserve platform';
 const metadata = 'Validate inputs and exact saved plan';
 const recheck = 'Recheck authorization, PR snapshot and platform lock before execution';
-const report = 'Report result against the original PR commit';
+const finish = 'Finalize required status and command result';
+const report = 'Post or update one PR command result (metadata only)';
+const extract = 'Extract only non-sensitive resource changes from the saved plan';
+const noOpSummary = {
+  version: 1, counts: { add: 0, change: 0, destroy: 0, replace: 0, read: 0, no_op: 0, forget: 0 },
+  resources: [], omitted: 0
+};
 
 test('workflow contract: exact PR commands, immutable checkout and metadata-only cleanup', () => {
   const job = workflow.jobs.terraform;
@@ -182,7 +193,7 @@ test('workflow contract: exact PR commands, immutable checkout and metadata-only
   assert.equal(checkout.with.ref, '${{ steps.request.outputs.sha }}');
   assert.equal(checkout.with['persist-credentials'], false);
   assert.ok(steps.indexOf(steps.find(item => item.id === 'request')) < steps.indexOf(checkout));
-  for (const step of steps) {
+  for (const step of Object.values(workflow.jobs).flatMap(job => job.steps)) {
     if (step.with?.script) assert.ok(!step.with.script.includes('${{'));
     if (step.run) assert.ok(!step.run.includes('${{'));
     if (step.uses) assert.match(step.uses, /@[a-f0-9]{40}$/);
@@ -192,7 +203,15 @@ test('workflow contract: exact PR commands, immutable checkout and metadata-only
   assert.equal(download.with['artifact-ids'], '${{ steps.request.outputs.artifact_id }}');
   const upload = steps.find(item => item.id === 'upload');
   assert.equal(upload.with['retention-days'], 1);
-  assert.equal(upload.with.path.trim().split('\n').length, 3);
+  assert.equal(upload.with.path.trim().split('\n').length, 4);
+  assert.ok(!upload.with.path.includes('plan.json'));
+  const reporter = workflow.jobs.report;
+  assert.deepEqual(reporter.needs, ['admission', 'terraform']);
+  assert.match(reporter.if, /always\(\)/);
+  assert.match(reporter.if, /github\.event\.issue\.pull_request/);
+  assert.deepEqual(reporter.permissions, { 'pull-requests': 'write' });
+  assert.equal(reporter.steps.length, 1);
+  assert.ok(!reporter.steps[0].uses.startsWith('actions/checkout'));
   const cleanup = workflow.jobs['release-lock'];
   assert.match(cleanup.if, /merged == true/);
   assert.equal(cleanup.permissions['id-token'], undefined);
@@ -214,8 +233,16 @@ test('untrusted comments cannot enter the privileged shared concurrency queue', 
     mutate(bad);
     await assert.rejects(script(name, bad));
     assert.equal(bad.outputs.authorized, undefined);
-    assert.equal(bad.comments.length, 1, 'Admission rejection must post a PR reply.');
-    assert.match(bad.comments[0].body, /command rejected/);
+    assert.ok(bad.outputs.reason);
+    assert.equal(bad.comments.length, 0, 'Only the independent result job posts comments.');
+    await withEnv({
+      ADMISSION_RESULT: 'failure', ADMISSION_REASON: bad.outputs.reason,
+      TERRAFORM_RESULT: 'skipped', COMMAND_RESULT: '', COMMAND_REASON: '',
+      PR_SHA: bad.outputs.sha, CHANGE_SUMMARY: '', GITHUB_SERVER_URL: 'https://github.com'
+    }, () => script(report, bad));
+    assert.equal(bad.comments.length, 1);
+    assert.match(bad.comments[0].body, /terraform plan: rejected/);
+    assert.match(bad.comments[0].body, /Change summary unavailable/);
     assert.deepEqual(bad.labels, []);
     assert.deepEqual(bad.writes, []);
   }
@@ -319,6 +346,14 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
       await script(metadata, f);
       fs.writeFileSync(path.join(temp, 'terraform.tfplan'), 'saved binary plan');
       fs.writeFileSync(path.join(root, '.terraform.lock.hcl'), 'matching lockfile');
+      const savedSummary = {
+        ...noOpSummary, counts: { ...noOpSummary.counts, add: 1 },
+        resources: [{
+          address: 'module.acr.azurerm_container_registry.this',
+          address_truncated: false, actions: ['create']
+        }]
+      };
+      fs.writeFileSync(path.join(temp, 'changes.json'), JSON.stringify(savedSummary));
       f.context.runId = 123;
       await script('Package explicit plan files and manifest', f);
       const downloaded = path.join(temp, 'terraform-plan');
@@ -327,6 +362,14 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
       const applyEnv = { COMMAND: 'apply', PLAN_RUN_ID: '123', PLAN_ATTEMPT: '1' };
       await withEnv(applyEnv, async () => {
         await script(metadata, f);
+        assert.deepEqual(JSON.parse(f.outputs.summary), savedSummary);
+        const applied = fixture('terraform apply');
+        await withEnv(resultEnv(JSON.parse(f.outputs.summary), {
+          TERRAFORM_RESULT: 'failure', COMMAND_RESULT: 'failure',
+          COMMAND_REASON: 'Saved-plan apply failed.'
+        }), () => script(report, applied));
+        assert.match(applied.comments[0].body, /1 to add, 0 to change, 0 to destroy/);
+        assert.match(applied.comments[0].body, /Intended saved-plan changes/);
         assert.equal(fs.readFileSync(path.join(root, '.terraform.lock.hcl'), 'utf8'), 'matching lockfile');
         for (const key of Object.keys(inputs)) {
           await withEnv({ [key]: `${inputs[key]}-changed` }, async () => {
@@ -343,7 +386,7 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
         await assert.rejects(script(metadata, f), /changed/);
         manifest.snapshot.pr_number = 7;
         fs.writeFileSync(manifestPath, JSON.stringify(manifest));
-        for (const file of ['terraform.tfplan', '.terraform.lock.hcl']) {
+        for (const file of ['terraform.tfplan', '.terraform.lock.hcl', 'changes.json']) {
           const target = path.join(downloaded, file);
           const original = fs.readFileSync(target);
           fs.writeFileSync(target, 'tampered');
@@ -400,7 +443,8 @@ test('status transitions never credit a new SHA, failed/cancelled or incomplete 
     PR_SHA: head, BASE_SHA: base, COMMAND: 'plan',
     GITHUB_SERVER_URL: 'https://github.com', STARTED: 'true',
     JOB_STATUS: 'success', PLAN_OUTCOME: 'success', UPLOAD_OUTCOME: 'success',
-    APPLY_OUTCOME: 'skipped', REJECTION: ''
+    APPLY_OUTCOME: 'skipped', REJECTION: '',
+    STEP_RESULTS: JSON.stringify({ request: { outcome: 'success' }, upload: { outcome: 'success' } })
   };
   await withEnv(env, async () => {
     const f = fixture();
@@ -410,42 +454,43 @@ test('status transitions never credit a new SHA, failed/cancelled or incomplete 
     ]);
     assert.ok(f.writes.every(item => item.sha === head));
     assert.equal(f.outputs.started, 'true');
-    await script(report, f);
+    await script(finish, f);
     assert.equal(f.writes.at(-1).state, 'success');
     assert.equal(f.writes.at(-1).sha, head);
-    assert.match(f.comments[0].body, /actions\/runs\/456/);
+    assert.equal(f.outputs.result, 'success');
+    assert.deepEqual(f.comments, []);
     assert.deepEqual(f.failures, []);
     for (const status of ['failure', 'cancelled']) {
       await withEnv({ JOB_STATUS: status }, async () => {
         const bad = fixture();
-        await script(report, bad);
+        await script(finish, bad);
         assert.equal(bad.writes[0].state, 'failure');
         assert.equal(bad.failures.length, 1);
       });
     }
     await withEnv({ UPLOAD_OUTCOME: 'failure' }, async () => {
       const bad = fixture();
-      await script(report, bad);
+      await script(finish, bad);
       assert.equal(bad.writes[0].state, 'failure');
     });
     const moved = fixture();
     moved.state.pr.head.sha = base;
-    await script(report, moved);
+    await script(finish, moved);
     assert.equal(moved.writes[0].sha, head);
     assert.equal(moved.writes[0].state, 'failure');
-    assert.match(moved.comments[0].body, /changed during execution/);
+    assert.match(moved.outputs.reason, /changed during execution/);
     await withEnv({ COMMAND: 'apply', APPLY_OUTCOME: 'success' }, async () => {
       const applied = fixture('terraform apply');
       await script('Invalidate required statuses', applied);
       assert.deepEqual(applied.writes.map(item => item.context), ['Terraform apply']);
-      await script(report, applied);
+      await script(finish, applied);
       assert.equal(applied.writes.at(-1).state, 'success');
     });
     await withEnv({ STARTED: '', REJECTION: 'Platform locked by #8.' }, async () => {
       const rejected = fixture();
-      await script(report, rejected);
+      await script(finish, rejected);
       assert.deepEqual(rejected.writes, []);
-      assert.match(rejected.comments[0].body, /Platform locked by #8/);
+      assert.match(rejected.outputs.reason, /Platform locked by #8/);
       assert.equal(rejected.failures.length, 1);
     });
     const partial = fixture();
@@ -465,4 +510,243 @@ test('metadata cleanup never releases an unmerged PR', async () => {
   await script(cleanup, f);
   assert.equal(f.labels[0].name, 'terraform-platform-lock');
   assert.equal(f.labels[0].issue_number, 7);
+});
+
+async function summarize(plan, showResult) {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'terraform-summary-'));
+  const f = fixture();
+  f.require = name => name === 'child_process' ? {
+    spawnSync: (program, args, options) => {
+      assert.equal(program, 'terraform');
+      assert.deepEqual(args, ['show', '-json', path.join(directory, 'terraform.tfplan')]);
+      assert.equal(options.encoding, 'utf8');
+      return showResult || { status: 0, stdout: JSON.stringify(plan) };
+    }
+  } : require(name);
+  try {
+    await withEnv({ RUNNER_TEMP: directory, GITHUB_WORKSPACE: directory }, () => script(extract, f));
+    const json = fs.readFileSync(path.join(directory, 'changes.json'), 'utf8');
+    assert.deepEqual(fs.readdirSync(directory), ['changes.json']);
+    assert.equal(json, f.outputs.summary);
+    return JSON.parse(json);
+  } finally {
+    fs.rmSync(directory, { recursive: true });
+  }
+}
+
+function machinePlan() {
+  return {
+    format_version: '1.2', terraform_version: '1.17.2',
+    prior_state: { values: { password: 'SECRET-BEFORE' } },
+    planned_values: { outputs: { password: { value: 'SECRET-AFTER' } } },
+    output_changes: { password: { after: 'SECRET-AFTER' } },
+    resource_changes: [
+      ['azurerm_container_registry.new', ['create']],
+      ['azurerm_container_registry.updated', ['update']],
+      ['azurerm_container_registry.old', ['delete']],
+      ['azurerm_container_registry.replaced_first', ['create', 'delete']],
+      ['azurerm_container_registry.replaced_last', ['delete', 'create']],
+      ['data.azurerm_client_config.current', ['read']],
+      ['azurerm_resource_group.unchanged', ['no-op']]
+    ].map(([address, actions]) => ({
+      address, mode: address.startsWith('data.') ? 'data' : 'managed',
+      change: {
+        actions, before: { password: 'SECRET-BEFORE' },
+        after: { password: 'SECRET-AFTER' }, after_sensitive: { password: true }
+      }
+    }))
+  };
+}
+
+function resultEnv(summary, overrides = {}) {
+  return {
+    ADMISSION_RESULT: 'success', ADMISSION_REASON: '',
+    TERRAFORM_RESULT: 'success', COMMAND_RESULT: 'success',
+    COMMAND_REASON: 'Saved Terraform command completed.',
+    PR_SHA: head, CHANGE_SUMMARY: summary ? JSON.stringify(summary) : '',
+    GITHUB_SERVER_URL: 'https://github.com', ...overrides
+  };
+}
+
+test('machine-readable plan summaries count mutations, replacements, reads and no-ops without values', async () => {
+  const summary = await summarize(machinePlan());
+  assert.deepEqual(summary.counts, {
+    add: 3, change: 1, destroy: 3, replace: 2, read: 1, no_op: 1, forget: 0
+  });
+  assert.equal(summary.resources.length, 6);
+  assert.equal(summary.omitted, 0);
+  assert.ok(!JSON.stringify(summary).includes('SECRET'));
+  assert.ok(!JSON.stringify(summary).includes('password'));
+  for (const resource of summary.resources) {
+    assert.deepEqual(Object.keys(resource).sort(), ['actions', 'address', 'address_truncated']);
+  }
+  const f = fixture();
+  await withEnv(resultEnv(summary), () => script(report, f));
+  const body = f.comments[0].body;
+  assert.match(body, /terraform plan: success/);
+  assert.match(body, /3 to add, 1 to change, 3 to destroy; 2 replacements/);
+  assert.match(body, /Replace \(create then destroy\)/);
+  assert.match(body, /Replace \(destroy then create\)/);
+  assert.match(body, /azurerm\\_container\\_registry/);
+  assert.match(body, new RegExp(head));
+  assert.match(body, /actions\/runs\/456/);
+  assert.ok(!body.includes('SECRET'));
+});
+
+test('no-op and read-only plans report real zero mutation counts, not unavailable-plan fallbacks', async () => {
+  for (const changes of [undefined, [], [
+    { address: 'data.azurerm_client_config.current', change: { actions: ['read'] } }
+  ]]) {
+    const summary = await summarize({ format_version: '1.2', resource_changes: changes });
+    assert.equal(summary.counts.add, 0);
+    assert.equal(summary.counts.change, 0);
+    assert.equal(summary.counts.destroy, 0);
+    const f = fixture();
+    await withEnv(resultEnv(summary), () => script(report, f));
+    assert.match(f.comments[0].body, /No infrastructure mutations are planned/);
+    assert.ok(!f.comments[0].body.includes('summary unavailable'));
+  }
+});
+
+test('failed plan and saved-plan apply report intended changes, never completed-operation claims', async () => {
+  const summary = await summarize(machinePlan());
+  for (const command of ['terraform plan', 'terraform apply']) {
+    for (const status of ['success', 'failure', 'cancelled']) {
+      const f = fixture(command);
+      await withEnv(resultEnv(summary, {
+        TERRAFORM_RESULT: status, COMMAND_RESULT: status === 'success' ? 'success' : 'failure',
+        COMMAND_REASON: status === 'success' ? 'Completed.' : 'Saved-plan apply failed.'
+      }), () => script(report, f));
+      const body = f.comments[0].body;
+      assert.match(body, new RegExp(`${command}: ${status === 'success' ? 'success' : 'failure'}`));
+      assert.match(body, /3 to add, 1 to change, 3 to destroy/);
+      if (command === 'terraform apply') {
+        assert.match(body, /Intended saved-plan changes \(not a record of completed operations\)/);
+      } else {
+        assert.match(body, /Saved-plan changes \(not applied\)/);
+      }
+    }
+  }
+});
+
+test('early failures and invalid/missing summaries produce explicit unavailable comments without guessed zeroes', async () => {
+  for (const env of [
+    { COMMAND_RESULT: 'rejected', COMMAND_REASON: 'Update this branch with current main.' },
+    { COMMAND_REASON: 'Shared platform configuration is missing or empty: main.tf.' },
+    { COMMAND_REASON: 'Azure OIDC/backend initialization failed.' },
+    { COMMAND_REASON: 'Required commit status publication failed.' }
+  ]) {
+    const f = fixture();
+    await withEnv(resultEnv(null, { TERRAFORM_RESULT: 'failure', COMMAND_RESULT: 'failure', ...env }),
+      () => script(report, f));
+    assert.equal(f.comments.length, 1);
+    const body = f.comments[0].body;
+    assert.match(body, /Change summary unavailable/);
+    assert.ok(!body.includes('0 to add'));
+    assert.ok(body.includes('does not mean zero changes'));
+  }
+  const leaked = {
+    ...noOpSummary, prior_state: { password: 'SECRET-MUST-NOT-POST' }
+  };
+  const bad = fixture();
+  await withEnv(resultEnv(leaked), () => script(report, bad));
+  assert.match(bad.comments[0].body, /Change summary unavailable/);
+  assert.ok(!bad.comments[0].body.includes('SECRET'));
+  assert.equal(bad.errors.length, 1);
+});
+
+test('reporting updates the existing bot result and surfaces GitHub delivery failures explicitly', async () => {
+  const f = fixture();
+  f.state.existingComments = [
+    { id: 8, user: { login: 'commenter' }, body: '<!-- terraform-command:456 -->' },
+    { id: 9, user: { login: 'github-actions[bot]' }, body: '<!-- terraform-command:456 --> old result' }
+  ];
+  await withEnv(resultEnv(noOpSummary), () => script(report, f));
+  assert.equal(f.comments.length, 1);
+  assert.equal(f.comments[0].comment_id, 9);
+  assert.equal(f.comments[0].issue_number, undefined);
+  const blocked = fixture();
+  blocked.github.rest.issues.createComment = async () => {
+    throw new Error('Resource not accessible by integration');
+  };
+  await withEnv(resultEnv(null), async () => {
+    await assert.rejects(script(report, blocked), /Resource not accessible/);
+  });
+  assert.match(blocked.failures[0], /GitHub could not deliver the PR result comment/);
+});
+
+test('long resource lists preserve all counts and escape/truncate Markdown without values', async () => {
+  const address = 'azurerm_resource.example["<img>`*test*' + 'x'.repeat(300) + '"]';
+  const summary = await summarize({
+    format_version: '1.2',
+    resource_changes: Array.from({ length: 101 }, (_, index) => ({
+      address: `${address}${index}`, change: { actions: ['create'] }
+    }))
+  });
+  assert.equal(summary.counts.add, 101);
+  assert.equal(summary.resources.length, 80);
+  assert.equal(summary.omitted, 21);
+  assert.equal(summary.resources[0].address.length, 240);
+  const f = fixture();
+  await withEnv(resultEnv(summary, { COMMAND_REASON: 'y'.repeat(6000) }), () => script(report, f));
+  assert.match(f.comments[0].body, /101 to add/);
+  assert.match(f.comments[0].body, /21 additional changes omitted/);
+  assert.match(f.comments[0].body, /address truncated/);
+  assert.match(f.comments[0].body, /reason truncated/);
+  assert.ok(!f.comments[0].body.includes('y'.repeat(1201)));
+  assert.ok(f.comments[0].body.length < 60000);
+  assert.ok(!f.comments[0].body.includes('<img>'));
+});
+
+test('invalid Terraform show output fails explicitly without leaking captured plan values', async () => {
+  for (const result of [
+    { status: 1, stdout: 'SECRET', stderr: 'SECRET' },
+    { status: 0, stdout: '{ "password": "SECRET" invalid' },
+    { status: 0, stdout: JSON.stringify({ format_version: '999' }) },
+    { status: 0, stdout: JSON.stringify({
+      format_version: '1.2',
+      resource_changes: [{ address: 'resource', change: { actions: ['SECRET'] } }]
+    }) }
+  ]) {
+    await assert.rejects(summarize(null, result), error => {
+      assert.ok(!error.message.includes('SECRET'));
+      return true;
+    });
+  }
+});
+
+test('failure-stage detail is preserved for early integrity and backend failures', async () => {
+  for (const [id, detail] of [
+    ['metadata', 'Retire the conflicting manual workflow terraform-apply.yml in this PR before running Terraform.'],
+    ['init', undefined]
+  ]) {
+    const f = fixture();
+    await withEnv({
+      STARTED: 'true', PR_SHA: head, BASE_SHA: base, REJECTION: '',
+      JOB_STATUS: 'failure', PLAN_OUTCOME: 'skipped', UPLOAD_OUTCOME: 'skipped',
+      APPLY_OUTCOME: 'skipped',
+      STEP_RESULTS: JSON.stringify({ request: { outcome: 'success' },
+        [id]: { outcome: 'failure', outputs: detail ? { error: detail } : {} } })
+    }, () => script(finish, f));
+    assert.equal(f.outputs.result, 'failure');
+    assert.match(f.outputs.reason, detail ? /Retire the conflicting/ : /Azure OIDC\/backend initialization/);
+  }
+});
+
+test('a required-status API failure still gives the independent reporter a useful failure reason', async () => {
+  const f = fixture();
+  f.github.rest.repos.createCommitStatus = async () => { throw new Error('Resource not accessible by integration'); };
+  await withEnv({
+    STARTED: 'true', PR_SHA: head, BASE_SHA: base, REJECTION: '',
+    JOB_STATUS: 'success', PLAN_OUTCOME: 'success', UPLOAD_OUTCOME: 'success',
+    APPLY_OUTCOME: 'skipped', STEP_RESULTS: JSON.stringify({ request: { outcome: 'success' } })
+  }, async () => {
+    await assert.rejects(script(finish, f), /Resource not accessible/);
+  });
+  assert.equal(f.outputs.result, 'failure');
+  await withEnv(resultEnv(null, {
+    TERRAFORM_RESULT: 'failure', COMMAND_RESULT: f.outputs.result, COMMAND_REASON: f.outputs.reason
+  }), () => script(report, f));
+  assert.match(f.comments[0].body, /required status publication failed/);
+  assert.match(f.comments[0].body, /terraform plan: failure/);
 });
