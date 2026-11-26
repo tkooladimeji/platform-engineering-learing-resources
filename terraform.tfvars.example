@@ -1,0 +1,10 @@
+subscription_id = "REPLACE_WITH_YOUR_SUBSCRIPTION_ID"
+
+location            = "eastus"
+resource_group_name = "rg-platform-engineering-learning"
+
+acr_name                = "platform-engineering-learning-acr"
+publisher_identity_name = "platform-engineering-learning-identity"
+
+github_owner           = "tkooladimeji"
+application_repository = "platform-engineering-learning"
