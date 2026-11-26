@@ -49,10 +49,11 @@ least-privilege scopes and ensure the hosted runner can reach the Blob endpoint.
 The backend uses Azure AD/OIDC, not storage account keys, with native Terraform
 state locking. The automatic `GITHUB_TOKEN` operates only in this repository;
 no custom PAT or cross-repository token is required.
-Jobs that post PR conversation replies or change PR labels request
-`pull-requests: write` as well as `issues: write`: these shared Issues API
-endpoints still need write permission for the pull-request resource. They do
-not merge PRs or modify branch protections.
+Jobs that change PR labels request `pull-requests: write` as well as
+`issues: write`: shared Issues API endpoints still need write permission for
+the pull-request resource. The independent result-comment job requests only
+`pull-requests: write`, with no checkout, Azure/OIDC or state access. These jobs
+do not merge PRs or modify branch protections.
 
 Terraform runs on GitHub-hosted Ubuntu with pinned actions and Terraform
 `1.17.2`; the existing AzureRM constraint is `5.15.0`. No local Terraform run is
@@ -89,15 +90,53 @@ the successful originating run and exact artifact ID, and applies its binary
 plan with its matching provider lockfile (`init -lockfile=readonly`). An uploaded
 manifest binds the PR, immutable head, current main base, root, backend identity,
 deployment variables, Terraform version and run attempt. Artifact SHA-256
-validation is fatal; manifest hashes also protect the plan/lockfile.
+validation is fatal; manifest hashes also protect the plan, lockfile and safe
+resource-change summary.
 
-Only those three explicit files (plan, lockfile, manifest) are uploaded for one
+Only four explicit files (plan, lockfile, manifest, whitelisted `changes.json`)
+are uploaded for one
 day. No state files or working directory are uploaded. Plans may include
 sensitive values: keep the repository private and restrict Actions/log/artifact
 access. Expiry, new code, changed main/variables/backend, failed or rerun plans
 require a fresh successful plan. The PR head/base/authorization/label are
 rechecked before execution; changes during execution never credit a new SHA.
 Terraform's saved-plan/state checks reject stale remote state.
+
+## Result comments
+
+Every recognized command has an independent `always()` result job, including
+commands rejected at admission/authorization and failures before Terraform
+starts. It posts one bot comment for the run, or updates that run's existing
+comment when retried. The comment includes success/failure/rejection, the
+selected/observed immutable PR commit, failing-stage reason and workflow link.
+If no snapshot or valid saved-plan summary exists, it says so explicitly,
+never inventing zero changes. GitHub comment API failures fail the reporting
+job with an explicit delivery error in Actions. Delivery cannot be guaranteed
+after a dead/cancelled runner, cancelled workflow or GitHub platform outage.
+
+The workflow derives counts and resource addresses/actions from
+`terraform show -json` of the actual saved binary plan. Raw JSON is captured
+only in memory, never logged or uploaded. The whitelist contains counts and
+resource identifiers/actions, not before/after values, outputs, state,
+provider data or secrets. Plans with unsupported machine-readable formats or
+actions fail explicitly rather than silently omitting mutations.
+
+Comments show creates, updates, destroys, reads and replacements (including
+replacement order). Each replacement counts as one add and one destroy.
+Read-only and no-op plans explicitly report no infrastructure mutations;
+state-only removals are distinguished from destroys. For apply, these are
+**intended saved-plan changes**, not an audit of completed operations, especially
+after a partial failure. Apply uses the same hash-verified summary packaged
+with the plan, not a new speculative plan. Plans produced before this summary
+format was introduced require a fresh plan.
+
+Resource lists are bounded to 80 entries, resource addresses to 240 characters
+and failure reasons to 1,200 characters, with truncation indicated. Counts
+always include the entire plan; Markdown/control characters are escaped.
+Do not place secrets in resource names or instance keys: resource addresses
+are intentionally visible in the PR summary.
+
+## Merge requirements
 
 After the workflow is on `main`, an administrator must configure a branch rule
 or ruleset requiring **`Terraform plan`** and **`Terraform apply`**, selecting
