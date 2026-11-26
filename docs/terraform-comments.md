@@ -20,24 +20,45 @@ protocol. The comment workflow rejects PR snapshots containing either old manual
 workflow; retire any such execution paths before plan/apply.
 
 Create the Azure Blob state account/container separately; the state key is
-`platform.tfstate`. The workflow does not bootstrap its own backend. Configure
-these repository **variables**, not client secrets:
+`platform.tfstate` for dev. The workflow does not bootstrap its own backend.
+Non-secret configuration is checked in under `deployments/platform/environments/`,
+not GitHub repository-settings variables:
 
-| Variable | Purpose |
+| Configuration field | Purpose |
 | --- | --- |
-| `TF_AZURE_CLIENT_ID` | Terraform managed identity/application client ID |
-| `AZURE_TENANT_ID` | Azure tenant |
-| `AZURE_SUBSCRIPTION_ID` | Backend/provider subscription |
-| `TF_STATE_STORAGE_ACCOUNT` | Existing Blob state storage account |
-| `TF_STATE_CONTAINER` | Existing private state container |
-| `ACR_NAME` | Globally unique shared registry name |
-| `AZURE_LOCATION` | Deployment region, e.g. `eastus` |
-| `COSMOS_ACCOUNT_NAME` | Globally unique Cosmos DB for NoSQL account name |
-| `COSMOS_ALLOWED_IP_RANGES` | Required nonempty JSON array of explicit public IPv4 addresses/CIDRs |
+| `azure_client_id` | Terraform managed identity/application client ID |
+| `azure_tenant_id` | Azure tenant |
+| `subscription_id` | Backend/provider subscription |
+| `backend_storage_account` | Existing Blob state storage account |
+| `backend_container` | Existing private state container |
+| `backend_key` | Environment's state blob key |
+| `resource_group_name` | Shared platform resource group in this environment |
+| `acr_name` | Globally unique shared registry name |
+| `location` | Deployment region, e.g. `eastus` |
+| `cosmos_account_name` | Globally unique Cosmos DB for NoSQL account name |
+| `cosmos_allowed_ip_ranges` | Required nonempty JSON array of explicit public IPv4 addresses/CIDRs |
+
+The workflow selects `dev.json` with its checked-in `TF_ENVIRONMENT: dev`.
+`prod.json` is an unconfigured future production template: replace its
+placeholders and configure a distinct state key and resource names before
+changing the selector through a reviewed main-branch workflow update. Production
+cannot reuse dev's backend state or resource group. Existing dev backend identity
+and resource addresses are unchanged. The global platform queue/label continues
+to serialize all execution; no new concurrency, deployment environment or
+automatic production rollout is introduced.
+
+The authorized immutable PR checkout supplies the selected configuration, which
+is parsed and validated before backend initialization. The workflow exports only
+an explicit field allowlist to Azure/Terraform and rejects unsupported fields,
+invalid JSON, placeholders, missing inputs and multiline values. All values and
+the selected environment/configuration path are bound to the saved-plan manifest.
+Repository-settings variables are unused by this workflow; legacy entries may be
+removed separately after the updated workflow reaches main. Keep secrets out of
+the configuration: Azure authentication uses OIDC, so no client secret is needed.
 
 See [Cosmos DB setup](cosmosdb.md) for firewall rules, free-tier quota/cost checks,
-the stockroom container contract and runtime-secret handling. Cosmos workflow
-inputs and their manifest checks must first be on `main`, because PR commands
+the stockroom container contract and runtime-secret handling. The configuration
+loader and its manifest checks must first be on `main`, because PR commands
 load the default-branch workflow rather than a PR's changed definition.
 
 Configure Azure OIDC with issuer `https://token.actions.githubusercontent.com`,
@@ -60,8 +81,8 @@ do not merge PRs or modify branch protections.
 Terraform runs on GitHub-hosted Ubuntu with pinned actions and Terraform
 `1.17.2`; the existing AzureRM constraint is `5.15.0`. No local Terraform run is
 needed. Set `ARM_USE_OIDC=true`, `ARM_USE_CLI=false`, `ARM_USE_AZUREAD=true`
-(already supplied by the workflow). Subscription, registry name, location and
-Cosmos account name/IP allowlist are passed through `TF_VAR_*`; other Terraform
+(already supplied by the workflow). The selected JSON configuration supplies the
+Azure/backend inputs and Terraform `TF_VAR_*` environment values; other Terraform
 inputs must be committed in the reviewed configuration, not provided through an
 alternate manual apply.
 

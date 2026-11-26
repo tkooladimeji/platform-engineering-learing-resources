@@ -29,26 +29,37 @@ data transfer or other paid features can incur charges. Existing ACR, Blob state
 storage and application hosting have separate charges. Free tier is not a blanket
 zero-cost guarantee; review Azure pricing and set subscription budgets/alerts.
 
-## Required configuration before a PR command
+## Checked-in environment configuration
 
-An administrator supplies these non-secret repository variables in this resources
-repository, in addition to the existing workflow inputs:
+Non-secret deployment inputs live in
+`deployments/platform/environments/dev.json` and `prod.json`, rather than GitHub
+repository settings. Dev includes the existing Azure OIDC identifiers, backend,
+resource group, ACR and region, plus the requested `platform-engineering` Cosmos
+account name and user-supplied public IP allowlist. The IP is committed with the
+user's explicit consent; it remains in Git history. Confirm the account name is
+globally available before applying.
 
-| Variable | Value |
-| --- | --- |
-| `COSMOS_ACCOUNT_NAME` | A globally unique 3-44 character lowercase account name using letters, numbers or hyphens |
-| `COSMOS_ALLOWED_IP_RANGES` | A nonempty JSON array of your explicit public IPv4 addresses or CIDRs |
+The main-branch workflow's `TF_ENVIRONMENT: dev` selects the dev configuration.
+Production is a separate, intentionally unconfigured template; placeholders and
+an empty allowlist fail before backend initialization. It does not deploy a
+second environment. To enable production later, fill in its own configuration and
+change the selector through a reviewed main-branch workflow update. Dev retains
+the existing `platform.tfstate`; production uses `prod/platform.tfstate` and
+different resource names. The workflow rejects production reusing dev's backend
+state or resource group. Production also needs its own OIDC permissions and an
+eligible free-tier subscription: two free-tier accounts cannot share one
+subscription. No extra regions, networking or environments are provisioned now.
 
-The allowlist format is `["<YOUR_PUBLIC_IPV4>/32"]`; replace the placeholder with
-your actual outbound public IP before saving it. No actual user IP is committed
-or discovered. For multiple clients, supply multiple explicit entries. Include
+Edit `cosmos_account_name` and the `cosmos_allowed_ip_ranges` JSON array through
+reviewed commits when needed. For multiple clients, supply multiple explicit
+entries. Include
 the actual runtime host's public egress address when deploying the services.
 Future AKS-hosted pods require the cluster's actual outbound public IPs in this
 allowlist; your local public IP alone does not permit AKS traffic. Determine those
 addresses from the cluster's configured egress before deploying the services.
 This configuration does not create or change AKS, NAT gateways or other networking.
-Dynamic residential IPs require updating this configuration and obtaining a
-fresh plan before applying the firewall change.
+Dynamic residential IPs require committing an update to this configuration and
+obtaining a fresh plan before applying the firewall change.
 
 Missing inputs, invalid/empty JSON and private/reserved/unrestricted IPv4 ranges
 fail explicitly. `0.0.0.0` (Azure-services bypass) and `0.0.0.0/0` are rejected;
@@ -58,17 +69,20 @@ provision the account/database/containers; runners do not need Cosmos data-plane
 access. Firewall changes can take up to 15 minutes to propagate.
 
 All cloud execution uses the existing exact `terraform plan` / `terraform apply`
-PR comments. The workflow definition must be on `main` before the new repository
+PR comments. The checked-in configuration loader must be on `main` before these
 inputs are supplied to Terraform: `issue_comment` executes the main-branch
 workflow, not a changed PR workflow. If this infrastructure PR must apply before
-merge, first land a workflow-only change containing the two Cosmos environment
-inputs and their configuration/manifest checks (with its tests), then update this
-branch from main. Do not bypass the workflow with a local/manual apply or silently
+merge, first land a workflow-only change containing the configuration loader,
+environment files and configuration/manifest checks (with its tests), then update
+this branch from main. Do not bypass the workflow with a local/manual apply or silently
 relax existing apply-before-merge requirements.
 
-Both Cosmos inputs are bound to the saved-plan manifest along with the existing
-SHA/base/backend/run bindings. Changing either requires a fresh plan. Do not put
-account keys in repository variables, committed tfvars or outputs.
+The environment, configuration path and all resolved inputs are bound to the
+saved-plan manifest along with the existing SHA/base/backend/run bindings.
+Changing any configuration requires a fresh plan. Repository-settings variables
+are not read by the new workflow and cannot override the checked-in values.
+Only the supported non-secret configuration fields are accepted. Do not put
+account keys or other secrets in these JSON files, tfvars or outputs.
 
 ## Application contract
 
