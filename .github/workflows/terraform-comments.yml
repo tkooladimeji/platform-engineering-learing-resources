@@ -1,0 +1,510 @@
+name: Terraform PR commands
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_target:
+    branches: [main]
+    types: [closed]
+
+permissions:
+  contents: read
+
+jobs:
+  admission:
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.issue.pull_request &&
+      (github.event.comment.body == 'terraform plan' ||
+       github.event.comment.body == 'terraform apply')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    outputs:
+      authorized: ${{ steps.admit.outputs.authorized }}
+    steps:
+      - name: Admit trusted PR commands without entering the platform queue
+        id: admit
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            try {
+              const repo = context.repo;
+              const { data: pr } = await github.rest.pulls.get({
+                ...repo, pull_number: context.issue.number
+              });
+              if (pr.state !== 'open' || pr.draft || pr.base.ref !== 'main' ||
+                  pr.base.repo.full_name !== `${repo.owner}/${repo.repo}` ||
+                  pr.head.repo?.full_name !== `${repo.owner}/${repo.repo}`) {
+                throw new Error('Only open, non-draft, same-repository PRs into main may run Terraform.');
+              }
+              for (const username of [context.payload.comment.user.login, pr.user.login]) {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ ...repo, username });
+                if (!['write', 'maintain', 'admin'].includes(data.permission)) {
+                  throw new Error(`${username} must have live repository write access.`);
+                }
+              }
+              core.setOutput('authorized', 'true');
+            } catch (error) {
+              const url = `${process.env.GITHUB_SERVER_URL}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+              await github.rest.issues.createComment({
+                ...context.repo, issue_number: context.issue.number,
+                body: `**Terraform command rejected:** ${error.message}\n\n[Workflow details](${url})`
+              });
+              throw error;
+            }
+
+  terraform:
+    needs: admission
+    if: needs.admission.outputs.authorized == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      statuses: write
+      actions: read
+      id-token: write
+    concurrency:
+      group: terraform-platform
+      cancel-in-progress: false
+    defaults:
+      run:
+        working-directory: deployments/platform
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      ARM_USE_OIDC: "true"
+      ARM_USE_CLI: "false"
+      ARM_USE_AZUREAD: "true"
+      ARM_CLIENT_ID: ${{ vars.TF_AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_acr_name: ${{ vars.ACR_NAME }}
+      TF_VAR_location: ${{ vars.AZURE_LOCATION }}
+      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
+      TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
+      TF_STATE_KEY: platform.tfstate
+      TF_VERSION: "1.17.2"
+    steps:
+      - name: Authorize command and reserve platform
+        id: request
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            try {
+              const repo = context.repo;
+              const number = context.issue.number;
+              const body = context.payload.comment.body;
+              if (!context.payload.issue.pull_request ||
+                  !['terraform plan', 'terraform apply'].includes(body) ||
+                  context.eventName !== 'issue_comment' ||
+                  context.ref !== 'refs/heads/main') {
+                throw new Error('Only exact PR commands on main are accepted.');
+              }
+              const command = body === 'terraform plan' ? 'plan' : 'apply';
+              async function requireWriter(username) {
+                const { data } = await github.rest.repos.getCollaboratorPermissionLevel({
+                  ...repo, username
+                });
+                if (!['write', 'maintain', 'admin'].includes(data.permission)) {
+                  throw new Error(`${username} must have live repository write access.`);
+                }
+              }
+              await requireWriter(context.payload.comment.user.login);
+              const { data: pr } = await github.rest.pulls.get({
+                ...repo, pull_number: number
+              });
+              if (pr.state !== 'open' || pr.draft || pr.base.ref !== 'main' ||
+                  pr.base.repo.full_name !== `${repo.owner}/${repo.repo}` ||
+                  pr.head.repo?.full_name !== `${repo.owner}/${repo.repo}`) {
+                throw new Error('Use an open, non-draft, same-repository PR targeting main; forks are rejected.');
+              }
+              await requireWriter(pr.user.login);
+              const { data: main } = await github.rest.repos.getBranch({
+                ...repo, branch: 'main'
+              });
+              const base = main.commit.sha;
+              if (context.sha !== base || pr.base.sha !== base) {
+                throw new Error('Main changed after this command was queued. Submit a new command.');
+              }
+              const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+                ...repo, basehead: `${base}...${pr.head.sha}`
+              });
+              if (!['ahead', 'identical'].includes(comparison.status)) {
+                throw new Error('Update this branch with current main, then run a fresh plan.');
+              }
+
+              const label = 'terraform-platform-lock';
+              await github.rest.issues.getLabel({ ...repo, name: label });
+              const locks = await github.paginate(github.rest.issues.listForRepo, {
+                ...repo, state: 'all', labels: label, per_page: 100
+              });
+              const other = locks.find(issue => issue.number !== number);
+              if (other) {
+                throw new Error(`Platform locked by #${other.number}, including if closed without merging. Reconcile infrastructure before manually removing an abandoned lock.`);
+              }
+              if (command === 'plan') {
+                await github.rest.issues.addLabels({
+                  ...repo, issue_number: number, labels: [label]
+                });
+              } else {
+                if (!locks.some(issue => issue.number === number)) {
+                  throw new Error('Run terraform plan first to reserve the platform.');
+                }
+                const statuses = await github.paginate(
+                  github.rest.repos.listCommitStatusesForRef,
+                  { ...repo, ref: pr.head.sha, per_page: 100 }
+                );
+                const status = statuses.find(item => item.context === 'Terraform plan');
+                const prefix = `${process.env.GITHUB_SERVER_URL}/${repo.owner}/${repo.repo}/actions/runs/`;
+                const runId = status?.target_url?.startsWith(prefix)
+                  ? status.target_url.slice(prefix.length) : '';
+                if (status?.state !== 'success' ||
+                    status.creator?.login !== 'github-actions[bot]' ||
+                    !/^[1-9][0-9]*$/.test(runId) ||
+                    !Number.isSafeInteger(Number(runId))) {
+                  throw new Error('This PR commit needs a successful plan from this workflow.');
+                }
+                const { data: workflow } = await github.rest.actions.getWorkflow({
+                  ...repo, workflow_id: 'terraform-comments.yml'
+                });
+                const { data: run } = await github.rest.actions.getWorkflowRun({
+                  ...repo, run_id: Number(runId)
+                });
+                if (run.workflow_id !== workflow.id ||
+                    run.path !== '.github/workflows/terraform-comments.yml' ||
+                    run.repository.full_name !== `${repo.owner}/${repo.repo}` ||
+                    run.event !== 'issue_comment' || run.head_branch !== 'main' ||
+                    run.head_sha !== base || run.status !== 'completed' ||
+                    run.conclusion !== 'success' || run.html_url !== status.target_url) {
+                  throw new Error('The originating plan run is not a successful command workflow for current main.');
+                }
+                const artifacts = await github.paginate(
+                  github.rest.actions.listWorkflowRunArtifacts,
+                  { ...repo, run_id: Number(runId), per_page: 100 }
+                );
+                const name = `terraform-plan-${number}-${pr.head.sha}`;
+                const matches = artifacts.filter(item => item.name === name);
+                if (matches.length !== 1 || matches[0].expired ||
+                    !/^sha256:[a-f0-9]{64}$/.test(matches[0].digest || '')) {
+                  throw new Error('The exact plan artifact is missing, expired, ambiguous or lacks a digest. Run a new plan.');
+                }
+                core.setOutput('plan_run_id', runId);
+                core.setOutput('plan_attempt', String(run.run_attempt));
+                core.setOutput('artifact_id', String(matches[0].id));
+              }
+              core.setOutput('command', command);
+              core.setOutput('sha', pr.head.sha);
+              core.setOutput('base_sha', base);
+              core.setOutput('pr_number', String(number));
+            } catch (error) {
+              core.setOutput('rejection', error.message);
+              throw error;
+            }
+
+      - name: Invalidate required statuses
+        id: start
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_SHA: ${{ steps.request.outputs.sha }}
+          COMMAND: ${{ steps.request.outputs.command }}
+        with:
+          script: |
+            const url = `${process.env.GITHUB_SERVER_URL}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            // Record intent before either API write so partial failures are reported.
+            core.setOutput('started', 'true');
+            const names = process.env.COMMAND === 'plan'
+              ? ['Terraform apply', 'Terraform plan'] : ['Terraform apply'];
+            for (const name of names) {
+              await github.rest.repos.createCommitStatus({
+                ...context.repo, sha: process.env.PR_SHA, context: name,
+                state: 'pending', target_url: url,
+                description: name === 'Terraform apply' && process.env.COMMAND === 'plan'
+                  ? 'Apply required after this plan' : 'Terraform command running'
+              });
+            }
+
+      - name: Check out the authorized immutable PR commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.request.outputs.sha }}
+          persist-credentials: false
+
+      - name: Install Terraform
+        uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: Download only the verified plan artifact
+        if: steps.request.outputs.command == 'apply'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ steps.request.outputs.artifact_id }}
+          run-id: ${{ steps.request.outputs.plan_run_id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/terraform-plan
+          merge-multiple: true
+          digest-mismatch: error
+
+      - name: Validate inputs and exact saved plan
+        id: metadata
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          COMMAND: ${{ steps.request.outputs.command }}
+          PR_SHA: ${{ steps.request.outputs.sha }}
+          BASE_SHA: ${{ steps.request.outputs.base_sha }}
+          PLAN_RUN_ID: ${{ steps.request.outputs.plan_run_id }}
+          PLAN_ATTEMPT: ${{ steps.request.outputs.plan_attempt }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const crypto = require('crypto');
+            const keys = [
+              'ARM_CLIENT_ID', 'ARM_TENANT_ID', 'ARM_SUBSCRIPTION_ID',
+              'TF_VAR_subscription_id', 'TF_VAR_acr_name', 'TF_VAR_location',
+              'TF_STATE_STORAGE_ACCOUNT', 'TF_STATE_CONTAINER', 'TF_STATE_KEY',
+              'TF_VERSION', 'ARM_USE_OIDC', 'ARM_USE_CLI', 'ARM_USE_AZUREAD'
+            ];
+            for (const key of keys) {
+              if (!process.env[key]?.trim()) throw new Error(`${key} is not configured.`);
+            }
+            const expected = {
+              pr_number: context.issue.number,
+              head_sha: process.env.PR_SHA,
+              base_sha: process.env.BASE_SHA,
+              root: 'deployments/platform',
+              configuration: Object.fromEntries(keys.map(key => [key, process.env[key]]))
+            };
+            const root = path.join(process.env.GITHUB_WORKSPACE, expected.root);
+            // Inspect the authorized PR checkout, so the initial infrastructure PR can run before merge.
+            for (const file of ['main.tf', 'providers.tf', 'backend.tf', 'variables.tf']) {
+              const target = path.join(root, file);
+              if (!fs.existsSync(target) || !fs.lstatSync(target).isFile() ||
+                  !/\S/.test(fs.readFileSync(target, 'utf8'))) {
+                throw new Error(`Shared platform configuration is missing or empty: ${file}.`);
+              }
+            }
+            for (const file of ['terraform-plan.yml', 'terraform-apply.yml']) {
+              if (fs.existsSync(path.join(process.env.GITHUB_WORKSPACE, '.github/workflows', file))) {
+                throw new Error(`Retire the conflicting manual workflow ${file} in this PR before running Terraform.`);
+              }
+            }
+            const downloaded = path.join(process.env.RUNNER_TEMP, 'terraform-plan');
+            if (process.env.COMMAND === 'apply') {
+              const files = ['.terraform.lock.hcl', 'manifest.json', 'terraform.tfplan'];
+              if (JSON.stringify(fs.readdirSync(downloaded).sort()) !== JSON.stringify(files)) {
+                throw new Error('The artifact must contain only the plan, lockfile and manifest.');
+              }
+              for (const file of files) {
+                if (!fs.lstatSync(path.join(downloaded, file)).isFile()) {
+                  throw new Error('Plan artifacts must contain regular files only.');
+                }
+              }
+              const actual = JSON.parse(fs.readFileSync(path.join(downloaded, 'manifest.json'), 'utf8'));
+              const { snapshot, plan_run_id, plan_attempt, hashes } = actual;
+              if (JSON.stringify(snapshot) !== JSON.stringify(expected) ||
+                  plan_run_id !== process.env.PLAN_RUN_ID ||
+                  plan_attempt !== process.env.PLAN_ATTEMPT) {
+                throw new Error('PR, main, backend, deployment inputs or plan attempt changed. Run a fresh plan.');
+              }
+              for (const file of ['terraform.tfplan', '.terraform.lock.hcl']) {
+                const digest = crypto.createHash('sha256')
+                  .update(fs.readFileSync(path.join(downloaded, file))).digest('hex');
+                if (hashes?.[file] !== digest) throw new Error(`Digest mismatch for ${file}.`);
+              }
+              fs.copyFileSync(path.join(downloaded, '.terraform.lock.hcl'), path.join(root, '.terraform.lock.hcl'));
+            }
+            fs.writeFileSync(path.join(process.env.RUNNER_TEMP, 'terraform-snapshot.json'), JSON.stringify(expected));
+
+      - name: Check formatting
+        working-directory: .
+        run: terraform fmt -check -diff -recursive
+
+      - name: Initialize remote Azure backend
+        env:
+          COMMAND: ${{ steps.request.outputs.command }}
+        run: |
+          args=()
+          if [[ "$COMMAND" == "apply" ]]; then
+            args+=("-lockfile=readonly")
+          fi
+          terraform init -input=false "${args[@]}" \
+            -backend-config="storage_account_name=$TF_STATE_STORAGE_ACCOUNT" \
+            -backend-config="container_name=$TF_STATE_CONTAINER" \
+            -backend-config="key=$TF_STATE_KEY" \
+            -backend-config="use_oidc=true" \
+            -backend-config="use_azuread_auth=true"
+
+      - name: Validate Terraform
+        run: terraform validate
+
+      - name: Recheck authorization, PR snapshot and platform lock before execution
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          PR_SHA: ${{ steps.request.outputs.sha }}
+          BASE_SHA: ${{ steps.request.outputs.base_sha }}
+        with:
+          script: |
+            const repo = context.repo;
+            const number = context.issue.number;
+            const { data: pr } = await github.rest.pulls.get({ ...repo, pull_number: number });
+            const { data: main } = await github.rest.repos.getBranch({ ...repo, branch: 'main' });
+            if (pr.state !== 'open' || pr.draft || pr.base.ref !== 'main' ||
+                pr.head.repo?.full_name !== `${repo.owner}/${repo.repo}` ||
+                pr.head.sha !== process.env.PR_SHA || pr.base.sha !== process.env.BASE_SHA ||
+                main.commit.sha !== process.env.BASE_SHA) {
+              throw new Error('PR or main changed before execution. Run a fresh plan.');
+            }
+            for (const username of [context.payload.comment.user.login, pr.user.login]) {
+              const { data } = await github.rest.repos.getCollaboratorPermissionLevel({ ...repo, username });
+              if (!['write', 'maintain', 'admin'].includes(data.permission)) {
+                throw new Error('Repository write authorization was revoked.');
+              }
+            }
+            const locks = await github.paginate(github.rest.issues.listForRepo, {
+              ...repo, state: 'all', labels: 'terraform-platform-lock', per_page: 100
+            });
+            if (locks.length !== 1 || locks[0].number !== number) {
+              throw new Error('The exclusive platform lock changed. Reconcile it before retrying.');
+            }
+
+      - name: Generate the saved plan
+        id: plan
+        if: steps.request.outputs.command == 'plan'
+        run: |
+          terraform plan -input=false -lock-timeout=5m \
+            -out="$RUNNER_TEMP/terraform.tfplan"
+
+      - name: Package explicit plan files and manifest
+        if: steps.request.outputs.command == 'plan'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const crypto = require('crypto');
+            const snapshot = JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'terraform-snapshot.json'), 'utf8'));
+            const directory = path.join(process.env.RUNNER_TEMP, 'terraform-plan');
+            fs.mkdirSync(directory);
+            fs.copyFileSync(path.join(process.env.RUNNER_TEMP, 'terraform.tfplan'), path.join(directory, 'terraform.tfplan'));
+            fs.copyFileSync(path.join(process.env.GITHUB_WORKSPACE, snapshot.root, '.terraform.lock.hcl'), path.join(directory, '.terraform.lock.hcl'));
+            const hashes = Object.fromEntries(['terraform.tfplan', '.terraform.lock.hcl'].map(file => [
+              file, crypto.createHash('sha256').update(fs.readFileSync(path.join(directory, file))).digest('hex')
+            ]));
+            fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify({
+              snapshot, plan_run_id: String(context.runId),
+              plan_attempt: process.env.GITHUB_RUN_ATTEMPT, hashes
+            }));
+
+      - name: Upload private short-lived plan artifact
+        id: upload
+        if: steps.request.outputs.command == 'plan'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terraform-plan-${{ steps.request.outputs.pr_number }}-${{ steps.request.outputs.sha }}
+          path: |
+            ${{ runner.temp }}/terraform-plan/terraform.tfplan
+            ${{ runner.temp }}/terraform-plan/.terraform.lock.hcl
+            ${{ runner.temp }}/terraform-plan/manifest.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Apply only the saved plan
+        id: apply
+        if: steps.request.outputs.command == 'apply'
+        run: |
+          terraform apply -input=false -lock-timeout=5m \
+            "$RUNNER_TEMP/terraform-plan/terraform.tfplan"
+
+      - name: Report result against the original PR commit
+        if: always()
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          JOB_STATUS: ${{ job.status }}
+          STARTED: ${{ steps.start.outputs.started }}
+          PR_SHA: ${{ steps.request.outputs.sha }}
+          BASE_SHA: ${{ steps.request.outputs.base_sha }}
+          REJECTION: ${{ steps.request.outputs.rejection }}
+          PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
+          APPLY_OUTCOME: ${{ steps.apply.outcome }}
+        with:
+          script: |
+            const command = context.payload.comment.body === 'terraform plan' ? 'plan' : 'apply';
+            const url = `${process.env.GITHUB_SERVER_URL}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const completed = command === 'plan'
+              ? process.env.PLAN_OUTCOME === 'success' && process.env.UPLOAD_OUTCOME === 'success'
+              : process.env.APPLY_OUTCOME === 'success';
+            let success = process.env.STARTED === 'true' &&
+              process.env.JOB_STATUS === 'success' && completed;
+            let note = process.env.REJECTION || '';
+            if (process.env.STARTED === 'true') {
+              const { data: pr } = await github.rest.pulls.get({
+                ...context.repo, pull_number: context.issue.number
+              });
+              const { data: main } = await github.rest.repos.getBranch({
+                ...context.repo, branch: 'main'
+              });
+              if (pr.state !== 'open' || pr.draft || pr.head.sha !== process.env.PR_SHA ||
+                  pr.base.sha !== process.env.BASE_SHA || main.commit.sha !== process.env.BASE_SHA) {
+                success = false;
+                note = 'PR or main changed during execution. No new commit is credited; run a fresh plan. Reconcile any applied infrastructure before removing the lock.';
+              }
+              await github.rest.repos.createCommitStatus({
+                ...context.repo, sha: process.env.PR_SHA, context: `Terraform ${command}`,
+                state: success ? 'success' : 'failure', target_url: url,
+                description: success ? 'Saved Terraform command completed'
+                  : 'Failed, cancelled or stale; inspect the workflow'
+              });
+            }
+            await github.rest.issues.createComment({
+              ...context.repo, issue_number: context.issue.number,
+              body: `**terraform ${command}: ${success ? 'success' : 'failed or rejected'}**\n\n[Workflow results and Terraform log](${url})` +
+                (note ? `\n\n${note}` : '') +
+                (success && command === 'plan' ? '\n\nReview the saved plan in the log, then comment `terraform apply` within 24 hours. The platform lock remains until merge.' : '')
+            });
+            if (!success) core.setFailed(note || 'Terraform did not complete successfully. See the failed step above.');
+
+  release-lock:
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write
+    concurrency:
+      group: terraform-platform
+      cancel-in-progress: false
+    steps:
+      - name: Release only a confirmed merged PR's lock (metadata only)
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const number = context.payload.pull_request.number;
+            const { data: pr } = await github.rest.pulls.get({
+              ...context.repo, pull_number: number
+            });
+            if (!pr.merged || pr.base.ref !== 'main') {
+              throw new Error('Only a confirmed merge into main releases the platform lock.');
+            }
+            const name = 'terraform-platform-lock';
+            const labels = await github.paginate(github.rest.issues.listLabelsOnIssue, {
+              ...context.repo, issue_number: number, per_page: 100
+            });
+            if (labels.some(label => label.name === name)) {
+              await github.rest.issues.removeLabel({
+                ...context.repo, issue_number: number, name
+              });
+            }
