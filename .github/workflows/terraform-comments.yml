@@ -22,7 +22,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write
       issues: write
     outputs:
       authorized: ${{ steps.admit.outputs.authorized }}
@@ -65,7 +65,7 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write
       issues: write
       statuses: write
       actions: read
@@ -483,7 +483,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       issues: write
-      pull-requests: read
+      pull-requests: write
     concurrency:
       group: terraform-platform
       cancel-in-progress: false

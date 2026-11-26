@@ -64,6 +64,11 @@ function fixture(command = 'terraform plan') {
       pull_request: { number: 7, merged: true }
     }
   };
+  function requirePullRequestWrite() {
+    if (state.tokenPermissions?.['pull-requests'] !== 'write') {
+      throw new Error('Resource not accessible by integration: PR comments and labels require pull_requests=write.');
+    }
+  }
   const github = {
     rest: {
       repos: {
@@ -89,10 +94,19 @@ function fixture(command = 'terraform plan') {
           assert.equal(query.labels, 'terraform-platform-lock');
           return { data: state.locks };
         },
-        addLabels: async (value) => { labels.push(value); },
-        createComment: async (value) => { comments.push(value); },
+        addLabels: async (value) => {
+          requirePullRequestWrite();
+          labels.push(value);
+        },
+        createComment: async (value) => {
+          requirePullRequestWrite();
+          comments.push(value);
+        },
         listLabelsOnIssue: async () => ({ data: [{ name: 'terraform-platform-lock' }] }),
-        removeLabel: async (value) => { labels.push(value); }
+        removeLabel: async (value) => {
+          requirePullRequestWrite();
+          labels.push(value);
+        }
       },
       actions: {
         getWorkflow: async ({ workflow_id }) => {
@@ -123,6 +137,8 @@ async function script(name, f) {
     workflow.jobs.admission.steps.find(item => item.name === name) ||
     workflow.jobs['release-lock'].steps.find(item => item.name === name);
   assert.ok(step?.with?.script, `Missing script: ${name}`);
+  const job = Object.values(workflow.jobs).find(item => item.steps.includes(step));
+  f.state.tokenPermissions = job.permissions;
   return new AsyncFunction('github', 'context', 'core', 'require', step.with.script)(
     f.github, f.context, f.core, require
   );
@@ -198,6 +214,7 @@ test('untrusted comments cannot enter the privileged shared concurrency queue', 
     mutate(bad);
     await assert.rejects(script(name, bad));
     assert.equal(bad.outputs.authorized, undefined);
+    assert.equal(bad.comments.length, 1, 'Admission rejection must post a PR reply.');
     assert.match(bad.comments[0].body, /command rejected/);
     assert.deepEqual(bad.labels, []);
     assert.deepEqual(bad.writes, []);
