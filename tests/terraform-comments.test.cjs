@@ -21,6 +21,8 @@ const inputs = {
   ARM_CLIENT_ID: 'client', ARM_TENANT_ID: 'tenant', ARM_SUBSCRIPTION_ID: 'subscription',
   TF_VAR_subscription_id: 'subscription', TF_VAR_acr_name: 'sharedacr',
   TF_VAR_location: 'eastus', TF_STATE_STORAGE_ACCOUNT: 'stateaccount',
+  TF_VAR_cosmos_account_name: 'stockroom-test',
+  TF_VAR_cosmos_allowed_ip_ranges: '["8.8.8.8/32"]',
   TF_STATE_CONTAINER: 'tfstate', TF_STATE_KEY: 'platform.tfstate',
   TF_VERSION: '1.17.2', ARM_USE_OIDC: 'true', ARM_USE_CLI: 'false',
   ARM_USE_AZUREAD: 'true'
@@ -189,6 +191,8 @@ test('workflow contract: exact PR commands, immutable checkout and metadata-only
   assert.match(job.if, /needs\.admission\.outputs\.authorized == 'true'/);
   assert.equal(job.concurrency.group, 'terraform-platform');
   assert.equal(job.concurrency['cancel-in-progress'], false);
+  assert.equal(job.env.TF_VAR_cosmos_account_name, '${{ vars.COSMOS_ACCOUNT_NAME }}');
+  assert.equal(job.env.TF_VAR_cosmos_allowed_ip_ranges, '${{ vars.COSMOS_ALLOWED_IP_RANGES }}');
   const triggers = workflow.on || workflow.true;
   assert.deepEqual(triggers.issue_comment.types, ['created']);
   assert.deepEqual(triggers.pull_request_target.types, ['closed']);
@@ -375,7 +379,9 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
         assert.match(applied.comments[0].body, /Intended saved-plan changes/);
         assert.equal(fs.readFileSync(path.join(root, '.terraform.lock.hcl'), 'utf8'), 'matching lockfile');
         for (const key of Object.keys(inputs)) {
-          await withEnv({ [key]: `${inputs[key]}-changed` }, async () => {
+          const changed = key === 'TF_VAR_cosmos_allowed_ip_ranges'
+            ? '["9.9.9.9/32"]' : `${inputs[key]}-changed`;
+          await withEnv({ [key]: changed }, async () => {
             await assert.rejects(script(metadata, f), /changed/, key);
           });
         }
@@ -403,6 +409,16 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
           await assert.rejects(script(metadata, f), /not configured/);
         });
       });
+      for (const key of ['TF_VAR_cosmos_account_name', 'TF_VAR_cosmos_allowed_ip_ranges']) {
+        await withEnv({ [key]: '' }, async () => {
+          await assert.rejects(script(metadata, f), /not configured/);
+        });
+      }
+      for (const value of ['not-json', '[]', '{}', 'null', '[""]', '[42]']) {
+        await withEnv({ TF_VAR_cosmos_allowed_ip_ranges: value }, async () => {
+          await assert.rejects(script(metadata, f), /nonempty JSON array/);
+        });
+      }
       fs.writeFileSync(path.join(root, 'main.tf'), ' \n');
       await assert.rejects(script(metadata, f), /missing or empty/);
       fs.unlinkSync(path.join(root, 'main.tf'));

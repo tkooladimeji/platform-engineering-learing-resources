@@ -2,12 +2,18 @@
 
 Learning resources and infrastructure examples for platform engineering.
 
-## Planned scope
+## Shared Azure platform
 
-- Terraform configuration for Azure Container Registry (ACR).
-- GitHub Actions authentication to Azure using OpenID Connect (OIDC).
+The Azure-only Terraform root is `deployments/platform`, using reusable modules
+under `modules/`. It provisions one shared resource group, ACR and a single-region
+free-tier Cosmos DB for NoSQL account for the stock-management services.
 
-Infrastructure configuration has not been added yet.
+Use the existing [Terraform PR command workflow](docs/terraform-comments.md) for
+all cloud plans and applies, with the shared `platform.tfstate` backend.
+The repository-root Terraform files are legacy examples, not the deployment root.
+
+See [Cosmos DB setup](docs/cosmosdb.md) for the required account name, explicit
+public IP allowlist, free-tier quota checks and runtime connection contract.
 
 ## Security
 

@@ -17,3 +17,23 @@ output "acr_login_server" {
   description = "Shared registry hostname used for image tags."
   value       = module.acr.login_server
 }
+
+output "cosmos_account_id" {
+  description = "Azure resource ID of the stockroom Cosmos DB account."
+  value       = module.cosmosdb.id
+}
+
+output "cosmos_endpoint" {
+  description = "HTTPS endpoint for the application's COSMOS_ENDPOINT."
+  value       = module.cosmosdb.endpoint
+}
+
+output "cosmos_database" {
+  description = "Database name for the application's COSMOS_DATABASE."
+  value       = module.cosmosdb.database_name
+}
+
+output "cosmos_container_ids" {
+  description = "Service container names mapped to Azure resource IDs."
+  value       = module.cosmosdb.container_ids
+}

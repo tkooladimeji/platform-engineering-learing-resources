@@ -91,6 +91,8 @@ jobs:
       TF_VAR_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
       TF_VAR_acr_name: ${{ vars.ACR_NAME }}
       TF_VAR_location: ${{ vars.AZURE_LOCATION }}
+      TF_VAR_cosmos_account_name: ${{ vars.COSMOS_ACCOUNT_NAME }}
+      TF_VAR_cosmos_allowed_ip_ranges: ${{ vars.COSMOS_ALLOWED_IP_RANGES }}
       TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
       TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
       TF_STATE_KEY: platform.tfstate
@@ -279,11 +281,22 @@ jobs:
               const keys = [
                 'ARM_CLIENT_ID', 'ARM_TENANT_ID', 'ARM_SUBSCRIPTION_ID',
                 'TF_VAR_subscription_id', 'TF_VAR_acr_name', 'TF_VAR_location',
+                'TF_VAR_cosmos_account_name', 'TF_VAR_cosmos_allowed_ip_ranges',
                 'TF_STATE_STORAGE_ACCOUNT', 'TF_STATE_CONTAINER', 'TF_STATE_KEY',
                 'TF_VERSION', 'ARM_USE_OIDC', 'ARM_USE_CLI', 'ARM_USE_AZUREAD'
               ];
               for (const key of keys) {
                 if (!process.env[key]?.trim()) throw new Error(`${key} is not configured.`);
+              }
+              let allowedIps;
+              try {
+                allowedIps = JSON.parse(process.env.TF_VAR_cosmos_allowed_ip_ranges);
+              } catch {
+                throw new Error('COSMOS_ALLOWED_IP_RANGES must be a nonempty JSON array of public IPv4 addresses or CIDRs.');
+              }
+              if (!Array.isArray(allowedIps) || allowedIps.length === 0 ||
+                  allowedIps.some(value => typeof value !== 'string' || !value.trim())) {
+                throw new Error('COSMOS_ALLOWED_IP_RANGES must be a nonempty JSON array of public IPv4 addresses or CIDRs.');
               }
               const expected = {
                 pr_number: context.issue.number,
