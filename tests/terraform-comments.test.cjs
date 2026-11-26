@@ -144,9 +144,12 @@ async function script(name, f) {
   assert.ok(step?.with?.script, `Missing script: ${name}`);
   const job = Object.values(workflow.jobs).find(item => item.steps.includes(step));
   f.state.tokenPermissions = job.permissions;
-  return new AsyncFunction('github', 'context', 'core', 'require', step.with.script)(
+  const result = await new AsyncFunction('github', 'context', 'core', 'require', step.with.script)(
     f.github, f.context, f.core, f.require || require
   );
+  // github-script writes its reserved result output after the embedded script returns.
+  f.core.setOutput('result', JSON.stringify(result) ?? '');
+  return result;
 }
 
 function withEnv(env, callback) {
@@ -457,7 +460,7 @@ test('status transitions never credit a new SHA, failed/cancelled or incomplete 
     await script(finish, f);
     assert.equal(f.writes.at(-1).state, 'success');
     assert.equal(f.writes.at(-1).sha, head);
-    assert.equal(f.outputs.result, 'success');
+    assert.equal(f.outputs.command_result, 'success');
     assert.deepEqual(f.comments, []);
     assert.deepEqual(f.failures, []);
     for (const status of ['failure', 'cancelled']) {
@@ -728,7 +731,7 @@ test('failure-stage detail is preserved for early integrity and backend failures
       STEP_RESULTS: JSON.stringify({ request: { outcome: 'success' },
         [id]: { outcome: 'failure', outputs: detail ? { error: detail } : {} } })
     }, () => script(finish, f));
-    assert.equal(f.outputs.result, 'failure');
+    assert.equal(f.outputs.command_result, 'failure');
     assert.match(f.outputs.reason, detail ? /Retire the conflicting/ : /Azure OIDC\/backend initialization/);
   }
 });
@@ -743,10 +746,44 @@ test('a required-status API failure still gives the independent reporter a usefu
   }, async () => {
     await assert.rejects(script(finish, f), /Resource not accessible/);
   });
-  assert.equal(f.outputs.result, 'failure');
+  assert.equal(f.outputs.command_result, 'failure');
   await withEnv(resultEnv(null, {
-    TERRAFORM_RESULT: 'failure', COMMAND_RESULT: f.outputs.result, COMMAND_REASON: f.outputs.reason
+    TERRAFORM_RESULT: 'failure', COMMAND_RESULT: f.outputs.command_result, COMMAND_REASON: f.outputs.reason
   }), () => script(report, f));
   assert.match(f.comments[0].body, /required status publication failed/);
   assert.match(f.comments[0].body, /terraform plan: failure/);
+});
+
+test('github-script reserved result overwrite cannot erase command outcomes propagated to the reporter', async () => {
+  const stepOutput = workflow.jobs.terraform.outputs.command_result.match(
+    /^\$\{\{ steps\.finish\.outputs\.(\w+) \}\}$/
+  )[1];
+  const jobOutput = workflow.jobs.report.env.COMMAND_RESULT.match(
+    /^\$\{\{ needs\.terraform\.outputs\.(\w+) \}\}$/
+  )[1];
+  for (const command of ['terraform plan', 'terraform apply']) {
+    for (const outcome of ['success', 'failure', 'rejected']) {
+      const f = fixture(command);
+      await withEnv({
+        STARTED: outcome === 'rejected' ? '' : 'true',
+        PR_SHA: head, BASE_SHA: base, REJECTION: outcome === 'rejected' ? 'Plan prerequisite missing.' : '',
+        JOB_STATUS: outcome === 'success' ? 'success' : 'failure',
+        PLAN_OUTCOME: outcome === 'success' ? 'success' : 'failure',
+        UPLOAD_OUTCOME: outcome === 'success' ? 'success' : 'skipped',
+        APPLY_OUTCOME: outcome === 'success' ? 'success' : 'failure',
+        STEP_RESULTS: JSON.stringify({ request: { outcome: outcome === 'rejected' ? 'failure' : 'success' } })
+      }, () => script(finish, f));
+      assert.equal(f.outputs.result, '', 'The action overwrites its reserved output with the undefined script return.');
+      assert.equal(f.outputs[stepOutput], outcome);
+      const jobOutputs = { command_result: f.outputs[stepOutput] };
+      await withEnv(resultEnv(noOpSummary, {
+        TERRAFORM_RESULT: outcome === 'success' ? 'success' : 'failure',
+        COMMAND_RESULT: jobOutputs[jobOutput], COMMAND_REASON: f.outputs.reason
+      }), () => script(report, f));
+      assert.match(f.comments[0].body, new RegExp(`${command}: ${outcome}`));
+    }
+  }
+  const missing = fixture();
+  await withEnv(resultEnv(noOpSummary, { COMMAND_RESULT: '' }), () => script(report, missing));
+  assert.match(missing.comments[0].body, /terraform plan: failure/);
 });

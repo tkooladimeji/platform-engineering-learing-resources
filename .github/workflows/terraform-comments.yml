@@ -61,7 +61,7 @@ jobs:
     if: needs.admission.outputs.authorized == 'true'
     outputs:
       sha: ${{ steps.request.outputs.sha || steps.request.outputs.observed_sha }}
-      result: ${{ steps.finish.outputs.result }}
+      command_result: ${{ steps.finish.outputs.command_result }}
       reason: ${{ steps.finish.outputs.reason }}
       summary: ${{ steps.summary.outputs.summary || steps.metadata.outputs.summary }}
     runs-on: ubuntu-latest
@@ -580,7 +580,8 @@ jobs:
                   note = 'PR or main changed during execution. No new commit is credited; run a fresh plan. Reconcile any applied infrastructure before removing the lock.';
                 }
               }
-              core.setOutput('result', success ? 'success' :
+              // github-script overwrites its reserved "result" output after the script returns.
+              core.setOutput('command_result', success ? 'success' :
                 outcomes.request?.outcome === 'failure' ? 'rejected' : 'failure');
               core.setOutput('reason', note || (success ? 'Saved Terraform command completed.' : 'Command did not complete.'));
               if (process.env.STARTED === 'true') {
@@ -593,7 +594,7 @@ jobs:
               }
               if (!success) core.setFailed(note || 'Terraform did not complete successfully. See the failed step above.');
             } catch (error) {
-              core.setOutput('result', 'failure');
+              core.setOutput('command_result', 'failure');
               core.setOutput('reason', `Final PR verification or required status publication failed: ${error.message}`);
               throw error;
             }
@@ -615,7 +616,7 @@ jobs:
       ADMISSION_RESULT: ${{ needs.admission.result }}
       ADMISSION_REASON: ${{ needs.admission.outputs.reason }}
       TERRAFORM_RESULT: ${{ needs.terraform.result }}
-      COMMAND_RESULT: ${{ needs.terraform.outputs.result }}
+      COMMAND_RESULT: ${{ needs.terraform.outputs.command_result }}
       COMMAND_REASON: ${{ needs.terraform.outputs.reason }}
       PR_SHA: ${{ needs.terraform.outputs.sha || needs.admission.outputs.sha }}
       CHANGE_SUMMARY: ${{ needs.terraform.outputs.summary }}
