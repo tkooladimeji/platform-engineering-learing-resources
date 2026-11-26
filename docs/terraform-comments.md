@@ -49,6 +49,10 @@ least-privilege scopes and ensure the hosted runner can reach the Blob endpoint.
 The backend uses Azure AD/OIDC, not storage account keys, with native Terraform
 state locking. The automatic `GITHUB_TOKEN` operates only in this repository;
 no custom PAT or cross-repository token is required.
+Jobs that post PR conversation replies or change PR labels request
+`pull-requests: write` as well as `issues: write`: these shared Issues API
+endpoints still need write permission for the pull-request resource. They do
+not merge PRs or modify branch protections.
 
 Terraform runs on GitHub-hosted Ubuntu with pinned actions and Terraform
 `1.17.2`; the existing AzureRM constraint is `5.15.0`. No local Terraform run is
