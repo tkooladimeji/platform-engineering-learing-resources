@@ -16,7 +16,7 @@ module "cosmosdb" {
 
   name                = var.cosmos_account_name
   resource_group_name = azurerm_resource_group.this.name
-  location            = azurerm_resource_group.this.location
+  location            = "centralus"
   allowed_ip_ranges   = var.cosmos_allowed_ip_ranges
   database_name       = "stockroom"
   containers = {

@@ -9,10 +9,17 @@ involved.
 ## Account, costs and quota
 
 The account is Azure Cosmos DB for NoSQL (`GlobalDocumentDB`), with free tier
-explicitly enabled at creation, Session consistency, one platform region and a
+explicitly enabled at creation, Session consistency, one region (`centralus`) and a
 manual **400 RU/s shared-throughput database**. Neither container has dedicated
 throughput. There is no serverless, autoscale, extra region, private endpoint or
 paid networking addition.
+
+The platform root sets the Cosmos module location independently to `centralus`
+after Azure rejected account creation in East US due to regional capacity.
+The environment JSON `location` remains the shared resource group/ACR region
+(`eastus` for dev); changing the database region does not relocate those resources.
+Central US capacity and subscription access must still be confirmed by Azure
+during deployment.
 
 **Before applying**, check in the Azure portal that the selected subscription has
 no existing free-tier Cosmos account, and that Cosmos DB is available in the
