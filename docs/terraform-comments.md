@@ -58,8 +58,10 @@ the configuration: Azure authentication uses OIDC, so no client secret is needed
 
 See [Cosmos DB setup](cosmosdb.md) for firewall rules, free-tier quota/cost checks,
 the stockroom container contract and runtime-secret handling. The configuration
-loader and its manifest checks must first be on `main`, because PR commands
-load the default-branch workflow rather than a PR's changed definition.
+loader and its manifest checks were introduced on `main` by prerequisite PR #7.
+PR commands load that default-branch workflow rather than a PR's changed
+definition. Keep infrastructure branches updated with current `main` before
+requesting a fresh plan.
 
 Configure Azure OIDC with issuer `https://token.actions.githubusercontent.com`,
 audience `api://AzureADTokenExchange` and subject

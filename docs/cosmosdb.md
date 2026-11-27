@@ -70,13 +70,12 @@ provision the account/database/containers; runners do not need Cosmos data-plane
 access. Firewall changes can take up to 15 minutes to propagate.
 
 All cloud execution uses the existing exact `terraform plan` / `terraform apply`
-PR comments. The checked-in configuration loader must be on `main` before these
-inputs are supplied to Terraform: `issue_comment` executes the main-branch
-workflow, not a changed PR workflow. If this infrastructure PR must apply before
-merge, first land a workflow-only change containing the configuration loader,
-environment files and configuration/manifest checks (with its tests), then update
-this branch from main. Do not bypass the workflow with a local/manual apply or silently
-relax existing apply-before-merge requirements.
+PR comments. The checked-in configuration loader and environment inputs reached
+`main` in prerequisite PR #7. Because `issue_comment` executes the main-branch
+workflow rather than a changed PR workflow, keep the infrastructure branch
+updated with current `main` and request a fresh plan after updates. Do not bypass
+the workflow with a local/manual apply or silently relax existing
+apply-before-merge requirements.
 
 The environment, configuration path and all resolved inputs are bound to the
 saved-plan manifest along with the existing SHA/base/backend/run bindings.
