@@ -17,11 +17,17 @@ const base = 'b'.repeat(40);
 const repo = { owner: 'tkooladimeji', repo: 'platform-engineering-learing-resources' };
 const fullName = `${repo.owner}/${repo.repo}`;
 const runUrl = `https://github.com/${fullName}/actions/runs/123`;
+const deploymentConfiguration = {
+  azure_client_id: '11111111-1111-1111-1111-111111111111',
+  azure_tenant_id: '22222222-2222-2222-2222-222222222222',
+  subscription_id: '33333333-3333-3333-3333-333333333333',
+  backend_storage_account: 'stateaccount', backend_container: 'tfstate',
+  backend_key: 'platform.tfstate', resource_group_name: 'rg-platform-engineering',
+  location: 'eastus', acr_name: 'sharedacr', cosmos_account_name: 'stockroom-test',
+  cosmos_allowed_ip_ranges: ['8.8.8.8/32']
+};
 const inputs = {
-  ARM_CLIENT_ID: 'client', ARM_TENANT_ID: 'tenant', ARM_SUBSCRIPTION_ID: 'subscription',
-  TF_VAR_subscription_id: 'subscription', TF_VAR_acr_name: 'sharedacr',
-  TF_VAR_location: 'eastus', TF_STATE_STORAGE_ACCOUNT: 'stateaccount',
-  TF_STATE_CONTAINER: 'tfstate', TF_STATE_KEY: 'platform.tfstate',
+  TF_ENVIRONMENT: 'dev',
   TF_VERSION: '1.17.2', ARM_USE_OIDC: 'true', ARM_USE_CLI: 'false',
   ARM_USE_AZUREAD: 'true'
 };
@@ -33,6 +39,7 @@ function fixture(command = 'terraform plan') {
   const labels = [];
   const failures = [];
   const errors = [];
+  const exported = {};
   const state = {
     pr: {
       number: 7, state: 'open', draft: false, user: { login: 'author' },
@@ -132,11 +139,12 @@ function fixture(command = 'terraform plan') {
     paginate: async (method, parameters) => (await method(parameters)).data
   };
   const core = {
+    exportVariable: (key, value) => { exported[key] = value; },
     setOutput: (key, value) => { outputs[key] = value; },
     setFailed: (message) => { failures.push(message); },
     error: (message) => { errors.push(message); }
   };
-  return { state, context, github, core, outputs, writes, comments, labels, failures, errors };
+  return { state, context, github, core, outputs, writes, comments, labels, failures, errors, exported };
 }
 
 async function script(name, f) {
@@ -189,6 +197,8 @@ test('workflow contract: exact PR commands, immutable checkout and metadata-only
   assert.match(job.if, /needs\.admission\.outputs\.authorized == 'true'/);
   assert.equal(job.concurrency.group, 'terraform-platform');
   assert.equal(job.concurrency['cancel-in-progress'], false);
+  assert.equal(job.env.TF_ENVIRONMENT, 'dev');
+  assert.ok(!JSON.stringify(workflow).includes('${{ vars.'));
   const triggers = workflow.on || workflow.true;
   assert.deepEqual(triggers.issue_comment.types, ['created']);
   assert.deepEqual(triggers.pull_request_target.types, ['closed']);
@@ -336,6 +346,15 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
   const temp = path.join(directory, 'temp');
   fs.mkdirSync(root, { recursive: true });
   fs.mkdirSync(temp);
+  const configDirectory = path.join(root, 'environments');
+  fs.mkdirSync(configDirectory);
+  const configPath = path.join(configDirectory, 'dev.json');
+  const saveConfig = value => fs.writeFileSync(configPath, JSON.stringify(value));
+  saveConfig(deploymentConfiguration);
+  fs.writeFileSync(path.join(configDirectory, 'prod.json'), JSON.stringify({
+    ...deploymentConfiguration, backend_key: 'prod/platform.tfstate',
+    resource_group_name: 'rg-platform-engineering-prod', cosmos_account_name: 'stockroom-prod'
+  }));
   for (const file of ['main.tf', 'providers.tf', 'backend.tf', 'variables.tf']) {
     fs.writeFileSync(path.join(root, file), 'mock Terraform configuration');
   }
@@ -347,6 +366,17 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
   try {
     await withEnv(env, async () => {
       await script(metadata, f);
+      assert.equal(f.exported.ARM_CLIENT_ID, deploymentConfiguration.azure_client_id);
+      assert.equal(f.exported.ARM_SUBSCRIPTION_ID, deploymentConfiguration.subscription_id);
+      assert.equal(f.exported.TF_VAR_subscription_id, deploymentConfiguration.subscription_id);
+      assert.equal(f.exported.TF_VAR_resource_group_name, deploymentConfiguration.resource_group_name);
+      assert.equal(f.exported.TF_STATE_KEY, 'platform.tfstate');
+      assert.equal(f.exported.TF_VAR_cosmos_allowed_ip_ranges, '["8.8.8.8/32"]');
+      await withEnv({ ARM_CLIENT_ID: 'ignored-repo-setting', TF_STATE_KEY: 'ignored-repo-setting' }, async () => {
+        await script(metadata, f);
+        assert.equal(f.exported.ARM_CLIENT_ID, deploymentConfiguration.azure_client_id);
+        assert.equal(f.exported.TF_STATE_KEY, deploymentConfiguration.backend_key);
+      });
       fs.writeFileSync(path.join(temp, 'terraform.tfplan'), 'saved binary plan');
       fs.writeFileSync(path.join(root, '.terraform.lock.hcl'), 'matching lockfile');
       const savedSummary = {
@@ -375,9 +405,17 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
         assert.match(applied.comments[0].body, /Intended saved-plan changes/);
         assert.equal(fs.readFileSync(path.join(root, '.terraform.lock.hcl'), 'utf8'), 'matching lockfile');
         for (const key of Object.keys(inputs)) {
-          await withEnv({ [key]: `${inputs[key]}-changed` }, async () => {
+          const changed = key === 'TF_ENVIRONMENT' ? 'prod' : `${inputs[key]}-changed`;
+          await withEnv({ [key]: changed }, async () => {
             await assert.rejects(script(metadata, f), /changed/, key);
           });
+        }
+        for (const [key, value] of Object.entries(deploymentConfiguration)) {
+          const changed = Array.isArray(value) ? ['9.9.9.9/32']
+            : key.endsWith('_id') ? '44444444-4444-4444-4444-444444444444' : `${value}-changed`;
+          saveConfig({ ...deploymentConfiguration, [key]: changed });
+          await assert.rejects(script(metadata, f), /changed/, key);
+          saveConfig(deploymentConfiguration);
         }
         for (const key of ['PR_SHA', 'BASE_SHA', 'PLAN_RUN_ID', 'PLAN_ATTEMPT']) {
           await withEnv({ [key]: 'different' }, async () => {
@@ -399,10 +437,56 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
         fs.writeFileSync(path.join(downloaded, 'terraform.tfstate'), 'must not upload state');
         await assert.rejects(script(metadata, f), /only the plan/);
         fs.unlinkSync(path.join(downloaded, 'terraform.tfstate'));
-        await withEnv({ ARM_CLIENT_ID: '' }, async () => {
+        await withEnv({ TF_VERSION: '' }, async () => {
           await assert.rejects(script(metadata, f), /not configured/);
         });
       });
+      for (const key of Object.keys(deploymentConfiguration).filter(key => key !== 'cosmos_allowed_ip_ranges')) {
+        saveConfig({ ...deploymentConfiguration, [key]: '' });
+        await assert.rejects(script(metadata, f), /not configured/);
+      }
+      for (const value of ['not-json', [], {}, null, [''], [42]]) {
+        saveConfig({ ...deploymentConfiguration, cosmos_allowed_ip_ranges: value });
+        await assert.rejects(script(metadata, f), /nonempty JSON array/);
+      }
+      saveConfig({ ...deploymentConfiguration, cosmos_key: 'must-not-be-accepted' });
+      await assert.rejects(script(metadata, f), /only supported non-secret fields/);
+      saveConfig({ ...deploymentConfiguration, backend_container: 'tfstate\nTF_STATE_KEY=other' });
+      await assert.rejects(script(metadata, f), /not configured/);
+      saveConfig({ ...deploymentConfiguration, azure_client_id: 'not-a-uuid' });
+      await assert.rejects(script(metadata, f), /must be a UUID/);
+      fs.writeFileSync(configPath, 'not-json');
+      await assert.rejects(script(metadata, f), /Invalid JSON deployment configuration/);
+      fs.unlinkSync(configPath);
+      await assert.rejects(script(metadata, f), /Missing checked-in deployment configuration/);
+      saveConfig(deploymentConfiguration);
+      await withEnv({ TF_ENVIRONMENT: '../dev' }, () =>
+        assert.rejects(script(metadata, f), /must select dev or prod/));
+      const prodPath = path.join(configDirectory, 'prod.json');
+      const production = {
+        ...deploymentConfiguration, backend_key: 'prod/platform.tfstate',
+        resource_group_name: 'rg-platform-engineering-prod', cosmos_account_name: 'stockroom-prod'
+      };
+      for (const unsafe of [
+        { ...production, backend_key: deploymentConfiguration.backend_key },
+        { ...production, resource_group_name: deploymentConfiguration.resource_group_name }
+      ]) {
+        fs.writeFileSync(prodPath, JSON.stringify(unsafe));
+        await withEnv({ TF_ENVIRONMENT: 'prod' }, () =>
+          assert.rejects(script(metadata, f), /must not reuse the dev backend state or resource group/));
+      }
+      fs.writeFileSync(prodPath, JSON.stringify(production));
+      await withEnv({ TF_ENVIRONMENT: 'prod' }, async () => {
+        await script(metadata, f);
+        assert.equal(f.exported.TF_STATE_KEY, 'prod/platform.tfstate');
+        assert.equal(f.exported.TF_VAR_resource_group_name, production.resource_group_name);
+      });
+      fs.copyFileSync(path.join(__dirname, '../deployments/platform/environments/prod.json'), prodPath);
+      await withEnv({ TF_ENVIRONMENT: 'prod' }, () =>
+        assert.rejects(script(metadata, f), /not configured/));
+      fs.copyFileSync(path.join(__dirname, '../deployments/platform/environments/dev.json'), configPath);
+      await script(metadata, f);
+      saveConfig(deploymentConfiguration);
       fs.writeFileSync(path.join(root, 'main.tf'), ' \n');
       await assert.rejects(script(metadata, f), /missing or empty/);
       fs.unlinkSync(path.join(root, 'main.tf'));
