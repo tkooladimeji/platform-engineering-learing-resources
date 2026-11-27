@@ -85,15 +85,7 @@ jobs:
       ARM_USE_OIDC: "true"
       ARM_USE_CLI: "false"
       ARM_USE_AZUREAD: "true"
-      ARM_CLIENT_ID: ${{ vars.TF_AZURE_CLIENT_ID }}
-      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
-      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      TF_VAR_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
-      TF_VAR_acr_name: ${{ vars.ACR_NAME }}
-      TF_VAR_location: ${{ vars.AZURE_LOCATION }}
-      TF_STATE_STORAGE_ACCOUNT: ${{ vars.TF_STATE_STORAGE_ACCOUNT }}
-      TF_STATE_CONTAINER: ${{ vars.TF_STATE_CONTAINER }}
-      TF_STATE_KEY: platform.tfstate
+      TF_ENVIRONMENT: dev
       TF_VERSION: "1.17.2"
     steps:
       - name: Authorize command and reserve platform
@@ -276,10 +268,73 @@ jobs:
               const fs = require('fs');
               const path = require('path');
               const crypto = require('crypto');
+              const environment = process.env.TF_ENVIRONMENT;
+              if (!['dev', 'prod'].includes(environment)) {
+                throw new Error('TF_ENVIRONMENT must select dev or prod in the main-branch workflow.');
+              }
+              const configPath = `deployments/platform/environments/${environment}.json`;
+              const target = path.join(process.env.GITHUB_WORKSPACE, configPath);
+              if (!fs.existsSync(target) || !fs.lstatSync(target).isFile()) {
+                throw new Error(`Missing checked-in deployment configuration: ${configPath}.`);
+              }
+              let config;
+              try {
+                config = JSON.parse(fs.readFileSync(target, 'utf8'));
+              } catch {
+                throw new Error(`Invalid JSON deployment configuration: ${configPath}.`);
+              }
+              const fields = {
+                azure_client_id: ['ARM_CLIENT_ID'],
+                azure_tenant_id: ['ARM_TENANT_ID'],
+                subscription_id: ['ARM_SUBSCRIPTION_ID', 'TF_VAR_subscription_id'],
+                backend_storage_account: ['TF_STATE_STORAGE_ACCOUNT'],
+                backend_container: ['TF_STATE_CONTAINER'],
+                backend_key: ['TF_STATE_KEY'],
+                resource_group_name: ['TF_VAR_resource_group_name'],
+                location: ['TF_VAR_location'],
+                acr_name: ['TF_VAR_acr_name'],
+                cosmos_account_name: ['TF_VAR_cosmos_account_name'],
+                cosmos_allowed_ip_ranges: ['TF_VAR_cosmos_allowed_ip_ranges']
+              };
+              if (!config || Array.isArray(config) || typeof config !== 'object' ||
+                  Object.keys(config).some(key => !Object.hasOwn(fields, key))) {
+                throw new Error('Deployment configuration must be an object containing only supported non-secret fields.');
+              }
+              for (const field of Object.keys(fields).filter(key => key !== 'cosmos_allowed_ip_ranges')) {
+                if (typeof config[field] !== 'string' || !config[field].trim() ||
+                    /[\r\n]/.test(config[field]) || config[field].includes('REPLACE_WITH_')) {
+                  throw new Error(`${field} is not configured in ${configPath}.`);
+                }
+              }
+              for (const field of ['azure_client_id', 'azure_tenant_id', 'subscription_id']) {
+                if (!/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(config[field])) {
+                  throw new Error(`${field} must be a UUID in ${configPath}.`);
+                }
+              }
+              const allowedIps = config.cosmos_allowed_ip_ranges;
+              if (!Array.isArray(allowedIps) || allowedIps.length === 0 ||
+                  allowedIps.some(value => typeof value !== 'string' || !value.trim() || /[\r\n]/.test(value))) {
+                throw new Error('cosmos_allowed_ip_ranges must be a nonempty JSON array of public IPv4 addresses or CIDRs.');
+              }
+              if (environment === 'prod') {
+                const dev = JSON.parse(fs.readFileSync(path.join(process.env.GITHUB_WORKSPACE,
+                  'deployments/platform/environments/dev.json'), 'utf8'));
+                if ((config.backend_storage_account === dev.backend_storage_account &&
+                     config.backend_container === dev.backend_container && config.backend_key === dev.backend_key) ||
+                    (config.subscription_id === dev.subscription_id &&
+                     config.resource_group_name === dev.resource_group_name)) {
+                  throw new Error('Production must not reuse the dev backend state or resource group.');
+                }
+              }
+              const deployment = {};
+              for (const [field, names] of Object.entries(fields)) {
+                for (const name of names) {
+                  deployment[name] = field === 'cosmos_allowed_ip_ranges'
+                    ? JSON.stringify(config[field]) : config[field];
+                }
+              }
               const keys = [
-                'ARM_CLIENT_ID', 'ARM_TENANT_ID', 'ARM_SUBSCRIPTION_ID',
-                'TF_VAR_subscription_id', 'TF_VAR_acr_name', 'TF_VAR_location',
-                'TF_STATE_STORAGE_ACCOUNT', 'TF_STATE_CONTAINER', 'TF_STATE_KEY',
+                'TF_ENVIRONMENT',
                 'TF_VERSION', 'ARM_USE_OIDC', 'ARM_USE_CLI', 'ARM_USE_AZUREAD'
               ];
               for (const key of keys) {
@@ -290,7 +345,11 @@ jobs:
                 head_sha: process.env.PR_SHA,
                 base_sha: process.env.BASE_SHA,
                 root: 'deployments/platform',
-                configuration: Object.fromEntries(keys.map(key => [key, process.env[key]]))
+                config_path: configPath,
+                configuration: {
+                  ...Object.fromEntries(keys.map(key => [key, process.env[key]])),
+                  ...deployment
+                }
               };
               const root = path.join(process.env.GITHUB_WORKSPACE, expected.root);
               // Inspect the authorized PR checkout, so the initial infrastructure PR can run before merge.
@@ -333,6 +392,9 @@ jobs:
                 fs.copyFileSync(path.join(downloaded, '.terraform.lock.hcl'), path.join(root, '.terraform.lock.hcl'));
               }
               fs.writeFileSync(path.join(process.env.RUNNER_TEMP, 'terraform-snapshot.json'), JSON.stringify(expected));
+              for (const [name, value] of Object.entries(deployment)) {
+                core.exportVariable(name, value);
+              }
             } catch (error) {
               core.setOutput('error', error.message);
               throw error;
