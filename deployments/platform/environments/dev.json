@@ -8,6 +8,6 @@
   "resource_group_name": "rg-platform-engineering",
   "location": "eastus",
   "acr_name": "platformengineeringlearningacr",
-  "cosmos_account_name": "platform-engineering",
+  "cosmos_account_name": "platform-engineering-dev",
   "cosmos_allowed_ip_ranges": ["102.89.22.162/32"]
 }

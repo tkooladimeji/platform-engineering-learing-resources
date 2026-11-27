@@ -34,13 +34,14 @@ zero-cost guarantee; review Azure pricing and set subscription budgets/alerts.
 Non-secret deployment inputs live in
 `deployments/platform/environments/dev.json` and `prod.json`, rather than GitHub
 repository settings. Dev includes the existing Azure OIDC identifiers, backend,
-resource group, ACR and region, plus the requested `platform-engineering` Cosmos
+resource group, ACR and region, plus the requested `platform-engineering-dev` Cosmos
 account name and user-supplied public IP allowlist. The IP is committed with the
 user's explicit consent; it remains in Git history. Confirm the account name is
 globally available before applying.
 
 The main-branch workflow's `TF_ENVIRONMENT: dev` selects the dev configuration.
-Production is a separate, intentionally unconfigured template; placeholders and
+Production uses account name `platform-engineering-prd` in a separate,
+otherwise unconfigured template; placeholders and
 an empty allowlist fail before backend initialization. It does not deploy a
 second environment. To enable production later, fill in its own configuration and
 change the selector through a reviewed main-branch workflow update. Dev retains
