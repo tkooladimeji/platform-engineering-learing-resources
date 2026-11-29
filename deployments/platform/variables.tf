@@ -51,3 +51,16 @@ variable "cosmos_allowed_ip_ranges" {
   type        = set(string)
   nullable    = false
 }
+
+variable "aks" {
+  description = "Optional AKS configuration for the selected environment."
+  type = object({
+    name                  = string
+    location              = string
+    vm_size               = string
+    node_count            = number
+    admin_principal_id    = string
+    api_allowed_ip_ranges = set(string)
+  })
+  default = null
+}
