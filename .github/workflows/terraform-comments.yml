@@ -1,5 +1,7 @@
 name: Terraform PR commands
 
+run-name: "Terraform ${{ github.event.comment.body == 'terraform plan' && 'plan' || github.event.comment.body == 'terraform apply' && 'apply' || 'cleanup' }} - PR #${{ github.event.issue.number || github.event.pull_request.number }}"
+
 on:
   issue_comment:
     types: [created]
@@ -22,11 +24,15 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write
+      actions: read
+      statuses: write
     outputs:
       authorized: ${{ steps.admit.outputs.authorized }}
       reason: ${{ steps.admit.outputs.reason }}
       sha: ${{ steps.admit.outputs.sha }}
+      base_sha: ${{ steps.admit.outputs.base_sha }}
+      invalidated: ${{ steps.admit.outputs.invalidated }}
     steps:
       - name: Admit trusted PR commands without entering the platform queue
         id: admit
@@ -35,10 +41,19 @@ jobs:
           script: |
             try {
               const repo = context.repo;
+              if (context.eventName !== 'issue_comment' || context.ref !== 'refs/heads/main' ||
+                  !context.payload.issue.pull_request ||
+                  !['terraform plan', 'terraform apply'].includes(context.payload.comment.body)) {
+                throw new Error('Only exact PR Terraform commands on main are recognized.');
+              }
+              await github.rest.reactions.createForIssueComment({
+                ...repo, comment_id: context.payload.comment.id, content: 'eyes'
+              });
               const { data: pr } = await github.rest.pulls.get({
                 ...repo, pull_number: context.issue.number
               });
               core.setOutput('sha', pr.head.sha);
+              core.setOutput('base_sha', pr.base.sha);
               if (pr.state !== 'open' || pr.draft || pr.base.ref !== 'main' ||
                   pr.base.repo.full_name !== `${repo.owner}/${repo.repo}` ||
                   pr.head.repo?.full_name !== `${repo.owner}/${repo.repo}`) {
@@ -50,6 +65,46 @@ jobs:
                   throw new Error(`${username} must have live repository write access.`);
                 }
               }
+              if (context.payload.comment.body === 'terraform apply') {
+                const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+                  ...repo, ref: pr.head.sha, per_page: 100
+                });
+                const plan = statuses.find(item => item.context === 'Terraform plan');
+                const prefix = `${process.env.GITHUB_SERVER_URL}/${repo.owner}/${repo.repo}/actions/runs/`;
+                const runId = plan?.target_url?.startsWith(prefix)
+                  ? plan.target_url.slice(prefix.length) : '';
+                if (plan?.state !== 'success' || plan.creator?.login !== 'github-actions[bot]' ||
+                    !/^[1-9][0-9]*$/.test(runId) || !Number.isSafeInteger(Number(runId))) {
+                  throw new Error('Run terraform plan first and wait for it to succeed before requesting apply.');
+                }
+                const { data: definition } = await github.rest.actions.getWorkflow({
+                  ...repo, workflow_id: 'terraform-comments.yml'
+                });
+                const { data: run } = await github.rest.actions.getWorkflowRun({
+                  ...repo, run_id: Number(runId)
+                });
+                if (run.workflow_id !== definition.id || run.path !== '.github/workflows/terraform-comments.yml' ||
+                    run.display_title !== `Terraform plan - PR #${context.issue.number}` ||
+                    run.repository.full_name !== `${repo.owner}/${repo.repo}` ||
+                    run.event !== 'issue_comment' || run.head_branch !== 'main' ||
+                    run.head_sha !== pr.base.sha || run.status !== 'completed' ||
+                    run.conclusion !== 'success' || run.html_url !== plan.target_url) {
+                  throw new Error('Wait for a successful plan workflow for current main before requesting apply.');
+                }
+              }
+              // A queued replan must invalidate an older successful plan immediately.
+              core.setOutput('invalidated', 'true');
+              const command = context.payload.comment.body === 'terraform plan' ? 'plan' : 'apply';
+              const names = command === 'plan'
+                ? ['Terraform merge gate', 'Terraform apply', 'Terraform plan']
+                : ['Terraform merge gate', 'Terraform apply'];
+              const url = `${process.env.GITHUB_SERVER_URL}/${repo.owner}/${repo.repo}/actions/runs/${context.runId}`;
+              for (const name of names) {
+                await github.rest.repos.createCommitStatus({
+                  ...repo, sha: pr.head.sha, context: name, state: 'pending',
+                  target_url: url, description: 'Authorized Terraform command waiting for execution'
+                });
+              }
               core.setOutput('authorized', 'true');
             } catch (error) {
               core.setOutput('reason', error.message);
@@ -60,7 +115,7 @@ jobs:
     needs: admission
     if: needs.admission.outputs.authorized == 'true'
     outputs:
-      sha: ${{ steps.request.outputs.sha || steps.request.outputs.observed_sha }}
+      sha: ${{ steps.request.outputs.sha || needs.admission.outputs.sha || steps.request.outputs.observed_sha }}
       command_result: ${{ steps.finish.outputs.command_result }}
       reason: ${{ steps.finish.outputs.reason }}
       summary: ${{ steps.summary.outputs.summary || steps.metadata.outputs.summary }}
@@ -91,6 +146,8 @@ jobs:
       - name: Authorize command and reserve platform
         id: request
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          ADMISSION_SHA: ${{ needs.admission.outputs.sha }}
         with:
           script: |
             try {
@@ -117,6 +174,9 @@ jobs:
                 ...repo, pull_number: number
               });
               core.setOutput('observed_sha', pr.head.sha);
+              if (pr.head.sha !== process.env.ADMISSION_SHA) {
+                throw new Error('PR head changed while this command was queued. Submit a fresh command.');
+              }
               if (pr.state !== 'open' || pr.draft || pr.base.ref !== 'main' ||
                   pr.base.repo.full_name !== `${repo.owner}/${repo.repo}` ||
                   pr.head.repo?.full_name !== `${repo.owner}/${repo.repo}`) {
@@ -176,6 +236,7 @@ jobs:
                 });
                 if (run.workflow_id !== workflow.id ||
                     run.path !== '.github/workflows/terraform-comments.yml' ||
+                    run.display_title !== `Terraform plan - PR #${number}` ||
                     run.repository.full_name !== `${repo.owner}/${repo.repo}` ||
                     run.event !== 'issue_comment' || run.head_branch !== 'main' ||
                     run.head_sha !== base || run.status !== 'completed' ||
@@ -186,7 +247,7 @@ jobs:
                   github.rest.actions.listWorkflowRunArtifacts,
                   { ...repo, run_id: Number(runId), per_page: 100 }
                 );
-                const name = `terraform-plan-${number}-${pr.head.sha}`;
+                const name = `terraform-plan-metadata-${number}-${pr.head.sha}`;
                 const matches = artifacts.filter(item => item.name === name);
                 if (matches.length !== 1 || matches[0].expired ||
                     !/^sha256:[a-f0-9]{64}$/.test(matches[0].digest || '')) {
@@ -214,10 +275,11 @@ jobs:
         with:
           script: |
             const url = `${process.env.GITHUB_SERVER_URL}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            // Record intent before either API write so partial failures are reported.
+            // Invalidate merge eligibility before changing either Terraform phase.
             core.setOutput('started', 'true');
             const names = process.env.COMMAND === 'plan'
-              ? ['Terraform apply', 'Terraform plan'] : ['Terraform apply'];
+              ? ['Terraform merge gate', 'Terraform apply', 'Terraform plan']
+              : ['Terraform merge gate', 'Terraform apply'];
             for (const name of names) {
               await github.rest.repos.createCommitStatus({
                 ...context.repo, sha: process.env.PR_SHA, context: name,
@@ -336,6 +398,9 @@ jobs:
                   throw new Error(`${field} must be a UUID in ${configPath}.`);
                 }
               }
+              if (config.backend_key.startsWith('terraform-plans/')) {
+                throw new Error('backend_key cannot use the reserved plan-blob namespace terraform-plans/.');
+              }
               if (environment === 'prod') {
                 const dev = JSON.parse(fs.readFileSync(path.join(process.env.GITHUB_WORKSPACE,
                   'deployments/platform/environments/dev.json'), 'utf8'));
@@ -386,9 +451,9 @@ jobs:
               }
               const downloaded = path.join(process.env.RUNNER_TEMP, 'terraform-plan');
               if (process.env.COMMAND === 'apply') {
-                const files = ['.terraform.lock.hcl', 'changes.json', 'manifest.json', 'terraform.tfplan'];
+                const files = ['.terraform.lock.hcl', 'changes.json', 'manifest.json'];
                 if (JSON.stringify(fs.readdirSync(downloaded).sort()) !== JSON.stringify(files)) {
-                  throw new Error('The artifact must contain only the plan, lockfile, manifest and safe change summary. Generate a fresh plan.');
+                  throw new Error('The artifact must contain only the lockfile, manifest and safe change summary, never the binary plan. Generate a fresh plan.');
                 }
                 for (const file of files) {
                   if (!fs.lstatSync(path.join(downloaded, file)).isFile()) {
@@ -396,18 +461,23 @@ jobs:
                   }
                 }
                 const actual = JSON.parse(fs.readFileSync(path.join(downloaded, 'manifest.json'), 'utf8'));
-                const { snapshot, plan_run_id, plan_attempt, hashes } = actual;
+                const { snapshot, plan_run_id, plan_attempt, hashes, plan_blob } = actual;
+                const expectedBlob = `terraform-plans/pr-${context.issue.number}/${process.env.PR_SHA}/${process.env.PLAN_RUN_ID}-${process.env.PLAN_ATTEMPT}.tfplan`;
                 if (JSON.stringify(snapshot) !== JSON.stringify(expected) ||
                     plan_run_id !== process.env.PLAN_RUN_ID ||
-                    plan_attempt !== process.env.PLAN_ATTEMPT) {
+                    plan_attempt !== process.env.PLAN_ATTEMPT || plan_blob !== expectedBlob) {
                   throw new Error('PR, main, backend, deployment inputs or plan attempt changed. Run a fresh plan.');
                 }
-                for (const file of ['terraform.tfplan', '.terraform.lock.hcl', 'changes.json']) {
+                if (!/^[a-f0-9]{64}$/.test(hashes?.['terraform.tfplan'] || '')) {
+                  throw new Error('The private saved-plan digest is missing or invalid. Run a fresh plan.');
+                }
+                for (const file of ['.terraform.lock.hcl', 'changes.json']) {
                   const digest = crypto.createHash('sha256')
                     .update(fs.readFileSync(path.join(downloaded, file))).digest('hex');
                   if (hashes?.[file] !== digest) throw new Error(`Digest mismatch for ${file}.`);
                 }
                 core.setOutput('summary', fs.readFileSync(path.join(downloaded, 'changes.json'), 'utf8'));
+                core.setOutput('plan_blob', expectedBlob);
                 fs.copyFileSync(path.join(downloaded, '.terraform.lock.hcl'), path.join(root, '.terraform.lock.hcl'));
               }
               fs.writeFileSync(path.join(process.env.RUNNER_TEMP, 'terraform-snapshot.json'), JSON.stringify(expected));
@@ -425,6 +495,64 @@ jobs:
         id: fmt
         working-directory: .
         run: terraform fmt -check -diff -recursive
+
+      - name: Authenticate private plan storage with Azure OIDC
+        id: storage-login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ env.ARM_CLIENT_ID }}
+          tenant-id: ${{ env.ARM_TENANT_ID }}
+          subscription-id: ${{ env.ARM_SUBSCRIPTION_ID }}
+
+      - name: Require private plan storage
+        id: storage-private
+        run: |
+          access="$(az storage container show --auth-mode login \
+            --account-name "$TF_STATE_STORAGE_ACCOUNT" \
+            --name "$TF_STATE_CONTAINER" \
+            --query properties.publicAccess --output json --only-show-errors)"
+          if [[ "$access" != "null" ]]; then
+            echo "The saved-plan container must have anonymous access disabled." >&2
+            exit 1
+          fi
+
+      - name: Download the private saved plan
+        id: private-download
+        if: steps.request.outputs.command == 'apply'
+        env:
+          PLAN_BLOB: ${{ steps.metadata.outputs.plan_blob }}
+        run: |
+          az storage blob download --auth-mode login \
+            --account-name "$TF_STATE_STORAGE_ACCOUNT" \
+            --container-name "$TF_STATE_CONTAINER" \
+            --name "$PLAN_BLOB" \
+            --file "$RUNNER_TEMP/terraform-plan/terraform.tfplan" \
+            --overwrite false --output none --only-show-errors
+
+      - name: Verify the private saved-plan digest
+        id: private-verify
+        if: steps.request.outputs.command == 'apply'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            try {
+              const fs = require('fs');
+              const path = require('path');
+              const crypto = require('crypto');
+              const directory = path.join(process.env.RUNNER_TEMP, 'terraform-plan');
+              const plan = path.join(directory, 'terraform.tfplan');
+              if (!fs.existsSync(plan) || !fs.lstatSync(plan).isFile()) {
+                throw new Error('The private saved plan is missing or not a regular file.');
+              }
+              const manifest = JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8'));
+              const digest = crypto.createHash('sha256').update(fs.readFileSync(plan)).digest('hex');
+              if (manifest.hashes?.['terraform.tfplan'] !== digest) {
+                throw new Error('Private saved-plan digest mismatch. Run a fresh plan.');
+              }
+            } catch (error) {
+              core.setOutput('error', error.message);
+              throw error;
+            }
 
       - name: Initialize remote Azure backend
         id: init
@@ -452,6 +580,8 @@ jobs:
         env:
           PR_SHA: ${{ steps.request.outputs.sha }}
           BASE_SHA: ${{ steps.request.outputs.base_sha }}
+          COMMAND: ${{ steps.request.outputs.command }}
+          PLAN_RUN_ID: ${{ steps.request.outputs.plan_run_id }}
         with:
           script: |
             try {
@@ -476,6 +606,17 @@ jobs:
               });
               if (locks.length !== 1 || locks[0].number !== number) {
                 throw new Error('The exclusive platform lock changed. Reconcile it before retrying.');
+              }
+              if (process.env.COMMAND === 'apply') {
+                const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+                  ...repo, ref: process.env.PR_SHA, per_page: 100
+                });
+                const plan = statuses.find(value => value.context === 'Terraform plan');
+                const expected = `${process.env.GITHUB_SERVER_URL}/${repo.owner}/${repo.repo}/actions/runs/${process.env.PLAN_RUN_ID}`;
+                if (plan?.state !== 'success' || plan.creator?.login !== 'github-actions[bot]' ||
+                    plan.target_url !== expected) {
+                  throw new Error('The selected plan changed or a replan was requested before apply. Wait for a fresh successful plan.');
+                }
               }
             } catch (error) {
               core.setOutput('error', error.message);
@@ -574,25 +715,40 @@ jobs:
             const snapshot = JSON.parse(fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'terraform-snapshot.json'), 'utf8'));
             const directory = path.join(process.env.RUNNER_TEMP, 'terraform-plan');
             fs.mkdirSync(directory);
-            fs.copyFileSync(path.join(process.env.RUNNER_TEMP, 'terraform.tfplan'), path.join(directory, 'terraform.tfplan'));
             fs.copyFileSync(path.join(process.env.GITHUB_WORKSPACE, snapshot.root, '.terraform.lock.hcl'), path.join(directory, '.terraform.lock.hcl'));
             fs.copyFileSync(path.join(process.env.RUNNER_TEMP, 'changes.json'), path.join(directory, 'changes.json'));
             const hashes = Object.fromEntries(['terraform.tfplan', '.terraform.lock.hcl', 'changes.json'].map(file => [
-              file, crypto.createHash('sha256').update(fs.readFileSync(path.join(directory, file))).digest('hex')
+              file, crypto.createHash('sha256').update(fs.readFileSync(
+                file === 'terraform.tfplan' ? path.join(process.env.RUNNER_TEMP, file) : path.join(directory, file)
+              )).digest('hex')
             ]));
+            const planBlob = `terraform-plans/pr-${context.issue.number}/${snapshot.head_sha}/${context.runId}-${process.env.GITHUB_RUN_ATTEMPT}.tfplan`;
             fs.writeFileSync(path.join(directory, 'manifest.json'), JSON.stringify({
               snapshot, plan_run_id: String(context.runId),
-              plan_attempt: process.env.GITHUB_RUN_ATTEMPT, hashes
+              plan_attempt: process.env.GITHUB_RUN_ATTEMPT, hashes, plan_blob: planBlob
             }));
+            core.setOutput('plan_blob', planBlob);
 
-      - name: Upload private short-lived plan artifact
+      - name: Upload the binary plan to private Azure Blob storage
+        id: private-upload
+        if: steps.request.outputs.command == 'plan'
+        env:
+          PLAN_BLOB: ${{ steps.package.outputs.plan_blob }}
+        run: |
+          az storage blob upload --auth-mode login \
+            --account-name "$TF_STATE_STORAGE_ACCOUNT" \
+            --container-name "$TF_STATE_CONTAINER" \
+            --name "$PLAN_BLOB" \
+            --file "$RUNNER_TEMP/terraform.tfplan" \
+            --overwrite false --validate-content --output none --only-show-errors
+
+      - name: Upload only short-lived non-sensitive plan metadata
         id: upload
         if: steps.request.outputs.command == 'plan'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: terraform-plan-${{ steps.request.outputs.pr_number }}-${{ steps.request.outputs.sha }}
+          name: terraform-plan-metadata-${{ steps.request.outputs.pr_number }}-${{ steps.request.outputs.sha }}
           path: |
-            ${{ runner.temp }}/terraform-plan/terraform.tfplan
             ${{ runner.temp }}/terraform-plan/.terraform.lock.hcl
             ${{ runner.temp }}/terraform-plan/manifest.json
             ${{ runner.temp }}/terraform-plan/changes.json
@@ -613,11 +769,12 @@ jobs:
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           JOB_STATUS: ${{ job.status }}
-          STARTED: ${{ steps.start.outputs.started }}
-          PR_SHA: ${{ steps.request.outputs.sha }}
-          BASE_SHA: ${{ steps.request.outputs.base_sha }}
+          STARTED: ${{ steps.start.outputs.started || needs.admission.outputs.invalidated }}
+          PR_SHA: ${{ steps.request.outputs.sha || needs.admission.outputs.sha }}
+          BASE_SHA: ${{ steps.request.outputs.base_sha || needs.admission.outputs.base_sha }}
           REJECTION: ${{ steps.request.outputs.rejection }}
           PLAN_OUTCOME: ${{ steps.plan.outcome }}
+          PRIVATE_UPLOAD_OUTCOME: ${{ steps.private-upload.outcome }}
           UPLOAD_OUTCOME: ${{ steps.upload.outcome }}
           APPLY_OUTCOME: ${{ steps.apply.outcome }}
           STEP_RESULTS: ${{ toJSON(steps) }}
@@ -627,7 +784,8 @@ jobs:
               const command = context.payload.comment.body === 'terraform plan' ? 'plan' : 'apply';
               const url = `${process.env.GITHUB_SERVER_URL}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
               const completed = command === 'plan'
-                ? process.env.PLAN_OUTCOME === 'success' && process.env.UPLOAD_OUTCOME === 'success'
+                ? process.env.PLAN_OUTCOME === 'success' && process.env.PRIVATE_UPLOAD_OUTCOME === 'success' &&
+                  process.env.UPLOAD_OUTCOME === 'success'
                 : process.env.APPLY_OUTCOME === 'success';
               let success = process.env.STARTED === 'true' &&
                 process.env.JOB_STATUS === 'success' && completed;
@@ -638,11 +796,16 @@ jobs:
                 ['download', 'Verified saved-plan download'],
                 ['metadata', 'PR inputs, root readiness or saved-plan integrity'],
                 ['fmt', 'Terraform formatting check'],
+                ['storage-login', 'Azure OIDC authentication for private plan storage'],
+                ['storage-private', 'Private saved-plan container access check'],
+                ['private-download', 'Private saved-plan download'],
+                ['private-verify', 'Private saved-plan integrity check'],
                 ['init', 'Azure OIDC/backend initialization (check Azure permissions and state configuration)'],
                 ['validate', 'Terraform configuration validation'],
                 ['recheck', 'Execution-time authorization, snapshot or platform lock check'],
                 ['plan', 'Terraform planning'], ['summary', 'Saved-plan resource summary extraction'],
-                ['package', 'Saved-plan packaging'], ['upload', 'Saved-plan upload'],
+                ['package', 'Saved-plan metadata packaging'],
+                ['private-upload', 'Private saved-plan upload'], ['upload', 'Safe metadata upload'],
                 ['apply', 'Saved-plan apply']
               ];
               const outcomes = JSON.parse(process.env.STEP_RESULTS);
@@ -696,9 +859,12 @@ jobs:
     timeout-minutes: 5
     permissions:
       pull-requests: write
+      statuses: write
     env:
       ADMISSION_RESULT: ${{ needs.admission.result }}
       ADMISSION_REASON: ${{ needs.admission.outputs.reason }}
+      ADMISSION_INVALIDATED: ${{ needs.admission.outputs.invalidated }}
+      ADMISSION_SHA: ${{ needs.admission.outputs.sha }}
       TERRAFORM_RESULT: ${{ needs.terraform.result }}
       COMMAND_RESULT: ${{ needs.terraform.outputs.command_result }}
       COMMAND_REASON: ${{ needs.terraform.outputs.reason }}
@@ -721,6 +887,20 @@ jobs:
             const escape = text => text.replace(/[\u0000-\u001f\u007f]/g, ' ')
               .replace(/[\\`*_{}\[\]()#+.!|<>]/g, '\\$&');
             const marker = `<!-- terraform-command:${context.runId} -->`;
+            if (!admitted && process.env.ADMISSION_INVALIDATED === 'true' &&
+                /^[a-f0-9]{40}$/.test(process.env.ADMISSION_SHA || '')) {
+              try {
+                for (const name of [`Terraform ${command}`, 'Terraform merge gate']) {
+                  await github.rest.repos.createCommitStatus({
+                    ...context.repo, sha: process.env.ADMISSION_SHA, context: name,
+                    state: 'failure', target_url: url,
+                    description: 'Command admission failed; submit a fresh Terraform command'
+                  });
+                }
+              } catch (error) {
+                core.setFailed(`Could not finalize the pre-queue status: ${error.message}`);
+              }
+            }
             const sha = /^[a-f0-9]{40}$/.test(process.env.PR_SHA || '')
               ? `\`${process.env.PR_SHA}\`` : 'unavailable (no PR snapshot selected)';
             let body = `${marker}\n**terraform ${command}: ${result}**\n\n` +

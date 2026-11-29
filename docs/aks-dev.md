@@ -54,6 +54,10 @@ az aks get-versions --location centralus --output table
 No local Terraform plan/apply is part of this guide. All infrastructure execution
 uses the existing PR-comment workflow, including its authorization, saved-plan
 verification and platform lock.
+Infrastructure PRs into main are gated on plan followed by apply; documentation-
+only PRs do not require Azure execution. Exact command comments receive an
+`eyes` reaction when processing starts. Binary plans are stored in private Azure
+Blob storage; GitHub Actions artifacts contain only safe metadata.
 
 ## 2. Merge the generic workflow support first
 
@@ -452,7 +456,8 @@ output "egress_ip_address" {
 
 Do not output kubeconfig, certificates, administrator credentials or Cosmos keys.
 Providers can still store sensitive computed attributes in Terraform state.
-Restrict state and saved-plan artifact access even without secret outputs.
+Restrict state/private plan Blob access even without secret outputs. Never
+upload binary plans to a public repository's Actions artifacts.
 
 ## 5. Integrate with the existing platform
 
