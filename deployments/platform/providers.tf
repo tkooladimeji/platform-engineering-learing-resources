@@ -22,5 +22,9 @@ provider "azurerm" {
   resource_providers_to_register = [
     "Microsoft.ContainerRegistry",
     "Microsoft.DocumentDB",
+    "Microsoft.ContainerService",
+    "Microsoft.Compute",
+    "Microsoft.Network",
+    "Microsoft.ManagedIdentity",
   ]
 }

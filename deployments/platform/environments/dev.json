@@ -4,10 +4,5 @@
   "subscription_id": "8f58b4ac-8139-46bd-bc70-11316d609d8b",
   "backend_storage_account": "platengineeringtfstate",
   "backend_container": "tfstate",
-  "backend_key": "platform.tfstate",
-  "resource_group_name": "rg-platform-engineering",
-  "location": "eastus",
-  "acr_name": "platformengineeringlearningacr",
-  "cosmos_account_name": "platform-engineering-dev",
-  "cosmos_allowed_ip_ranges": ["102.89.22.162/32"]
+  "backend_key": "platform.tfstate"
 }

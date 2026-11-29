@@ -37,3 +37,15 @@ output "cosmos_container_ids" {
   description = "Service container names mapped to Azure resource IDs."
   value       = module.cosmosdb.container_ids
 }
+
+output "aks_clusters" {
+  description = "AKS identifiers and outbound addresses."
+  value = {
+    for key, cluster in module.aks : key => {
+      id                  = cluster.id
+      name                = cluster.name
+      node_resource_group = cluster.node_resource_group
+      egress_ip_address   = cluster.egress_ip_address
+    }
+  }
+}

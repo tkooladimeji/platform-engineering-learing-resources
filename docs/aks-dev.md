@@ -147,8 +147,7 @@ overwrite it with the example placeholder. Replace the administrator IP placehol
 with your actual current public IPv4 address. To check it yourself:
 
 ```bash
-curl -4 --fail --show-error https://api.ipify.org
-printf '\n'
+ou
 ```
 
 Use `/32` for an individual IP, not your laptop's private LAN address.
