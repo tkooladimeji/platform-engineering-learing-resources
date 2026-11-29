@@ -165,6 +165,9 @@ only in the existing **private Azure Blob container**, under
 `terraform-plans/pr-<number>/<head-sha>/<run-id>-<attempt>.tfplan`, never uploaded
 to GitHub Actions. The workflow uses Azure OIDC and `--auth-mode login`, not
 storage keys, and verifies anonymous container access is disabled before plan/apply.
+The check validates structured container metadata with an explicit null
+`properties.publicAccess`; Azure CLI suppresses scalar null query output.
+Empty/malformed responses, missing properties and public access all fail closed.
 Uploads cannot overwrite an existing plan blob.
 Backend state keys cannot use the reserved `terraform-plans/` namespace.
 

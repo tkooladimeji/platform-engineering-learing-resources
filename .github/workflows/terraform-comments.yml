@@ -507,14 +507,21 @@ jobs:
       - name: Require private plan storage
         id: storage-private
         run: |
-          access="$(az storage container show --auth-mode login \
+          container="$(az storage container show --auth-mode login \
             --account-name "$TF_STATE_STORAGE_ACCOUNT" \
             --name "$TF_STATE_CONTAINER" \
-            --query properties.publicAccess --output json --only-show-errors)"
-          if [[ "$access" != "null" ]]; then
-            echo "The saved-plan container must have anonymous access disabled." >&2
-            exit 1
-          fi
+            --query '{name:name,properties:properties}' --output json --only-show-errors)"
+          CONTAINER_RESPONSE="$container" node <<'NODE'
+          const container = JSON.parse(process.env.CONTAINER_RESPONSE);
+          if (!container || container.name !== process.env.TF_STATE_CONTAINER ||
+              !container.properties ||
+              !Object.prototype.hasOwnProperty.call(container.properties, 'publicAccess')) {
+            throw new Error('Cannot verify saved-plan container privacy: container metadata is missing or unexpected.');
+          }
+          if (container.properties.publicAccess !== null) {
+            throw new Error('The saved-plan container must have anonymous access disabled.');
+          }
+          NODE
 
       - name: Download the private saved plan
         id: private-download

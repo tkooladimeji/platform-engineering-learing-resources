@@ -268,16 +268,26 @@ test('private plan storage rejects anonymous container access and storage-check 
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'private-plan-storage-'));
   try {
     const az = path.join(directory, 'az');
-    fs.writeFileSync(az, '#!/bin/sh\nif [ "$MOCK_ACCESS" = "error" ]; then exit 1; fi\nprintf "%s\\n" "$MOCK_ACCESS"\n', { mode: 0o700 });
+    fs.writeFileSync(az, '#!/bin/sh\nif [ "$MOCK_ACCESS" = "error" ]; then exit 1; fi\n' +
+      'for arg do\nif [ "$arg" = "properties.publicAccess" ]; then exit 0; fi\ndone\n' +
+      'printf "%s\\n" "$MOCK_ACCESS"\n', { mode: 0o700 });
     const check = steps.find(item => item.id === 'storage-private').run;
-    for (const access of ['null', '"blob"', '"container"', 'error']) {
+    const privateContainer = JSON.stringify({ name: 'offline', properties: { publicAccess: null } });
+    for (const access of [
+      privateContainer,
+      JSON.stringify({ name: 'offline', properties: { publicAccess: 'blob' } }),
+      JSON.stringify({ name: 'offline', properties: { publicAccess: 'container' } }),
+      JSON.stringify({ name: 'offline', properties: {} }),
+      JSON.stringify({ name: 'different-container', properties: { publicAccess: null } }),
+      '{}', 'null', '', 'invalid JSON', 'error'
+    ]) {
       const result = spawnSync('bash', ['-c', `set -euo pipefail\n${check}`], {
         encoding: 'utf8',
         env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, MOCK_ACCESS: access,
           TF_STATE_STORAGE_ACCOUNT: 'offline', TF_STATE_CONTAINER: 'offline' }
       });
       assert.ifError(result.error);
-      assert.equal(result.status === 0, access === 'null', access);
+      assert.equal(result.status === 0, access === privateContainer, access);
     }
   } finally {
     fs.rmSync(directory, { recursive: true });
