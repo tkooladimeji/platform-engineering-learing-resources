@@ -15,9 +15,17 @@ The repository-root Terraform files are legacy examples, not the deployment root
 See [Cosmos DB setup](docs/cosmosdb.md) for the required account name, explicit
 public IP allowlist, free-tier quota checks and runtime connection contract.
 Non-secret deployment inputs are checked in under
-`deployments/platform/environments/`: `dev.json` configures the current platform
-and `prod.json` is an unconfigured production template. The workflow selects dev;
+`deployments/platform/environments/`: `dev.json` configures the runner/backend,
+and `dev.tfvars.json` supplies resource inputs directly to Terraform. The matching
+production files are unconfigured templates. The generic workflow selects dev;
 there are no required repository-settings variables.
+Future modules add Terraform variables and entries in the variable file, not
+module-specific workflow code. See the workflow documentation for the temporary
+legacy-field migration needed while this support change reaches `main`.
+For the next infrastructure change, follow the complete
+[AKS development setup guide](docs/aks-dev.md), including Terraform code,
+application Helm overlays and deployment commands. The guide does not mean
+AKS has been provisioned.
 
 ## Security
 

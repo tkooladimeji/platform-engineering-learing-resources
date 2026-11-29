@@ -7,6 +7,8 @@
 *.tfplan
 *.tfvars
 *.tfvars.json
+!deployments/platform/environments/dev.tfvars.json
+!deployments/platform/environments/prod.tfvars.json
 
 crash.log
 crash.*.log
