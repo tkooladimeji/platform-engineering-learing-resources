@@ -3,7 +3,7 @@ const { test } = require('node:test');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 
 // Execute the actual inline scripts, without loading code from an untrusted PR.
 const workflow = JSON.parse(execFileSync('ruby', [
@@ -40,6 +40,7 @@ function fixture(command = 'terraform plan') {
   const outputs = {};
   const writes = [];
   const comments = [];
+  const reactions = [];
   const labels = [];
   const failures = [];
   const errors = [];
@@ -58,12 +59,13 @@ function fixture(command = 'terraform plan') {
     }],
     run: {
       workflow_id: 42, path: '.github/workflows/terraform-comments.yml',
+      display_title: 'Terraform plan - PR #7',
       repository: { full_name: fullName }, event: 'issue_comment',
       head_branch: 'main', head_sha: base, status: 'completed',
       conclusion: 'success', html_url: runUrl, run_attempt: 1
     },
     artifacts: [{
-      id: 321, name: `terraform-plan-7-${head}`, expired: false,
+      id: 321, name: `terraform-plan-metadata-7-${head}`, expired: false,
       digest: `sha256:${'c'.repeat(64)}`
     }]
   };
@@ -72,7 +74,7 @@ function fixture(command = 'terraform plan') {
     eventName: 'issue_comment', ref: 'refs/heads/main',
     payload: {
       issue: { pull_request: {} },
-      comment: { body: command, user: { login: 'commenter' } },
+      comment: { id: 654, body: command, user: { login: 'commenter' } },
       pull_request: { number: 7, merged: true }
     }
   };
@@ -83,6 +85,12 @@ function fixture(command = 'terraform plan') {
   }
   const github = {
     rest: {
+      reactions: {
+        createForIssueComment: async value => {
+          requirePullRequestWrite();
+          reactions.push(value);
+        }
+      },
       repos: {
         getCollaboratorPermissionLevel: async ({ username }) => ({
           data: { permission: state.permissions[username] }
@@ -148,7 +156,7 @@ function fixture(command = 'terraform plan') {
     setFailed: (message) => { failures.push(message); },
     error: (message) => { errors.push(message); }
   };
-  return { state, context, github, core, outputs, writes, comments, labels, failures, errors, exported };
+  return { state, context, github, core, outputs, writes, comments, reactions, labels, failures, errors, exported };
 }
 
 async function script(name, f) {
@@ -156,9 +164,11 @@ async function script(name, f) {
   assert.ok(step?.with?.script, `Missing script: ${name}`);
   const job = Object.values(workflow.jobs).find(item => item.steps.includes(step));
   f.state.tokenPermissions = job.permissions;
-  const result = await new AsyncFunction('github', 'context', 'core', 'require', step.with.script)(
+  const invoke = () => new AsyncFunction('github', 'context', 'core', 'require', step.with.script)(
     f.github, f.context, f.core, f.require || require
   );
+  const result = step.id === 'request' && process.env.ADMISSION_SHA === undefined
+    ? await withEnv({ ADMISSION_SHA: head }, invoke) : await invoke();
   // github-script writes its reserved result output after the embedded script returns.
   f.core.setOutput('result', JSON.stringify(result) ?? '');
   return result;
@@ -220,8 +230,18 @@ test('workflow contract: exact PR commands, immutable checkout and metadata-only
   assert.equal(download.with['artifact-ids'], '${{ steps.request.outputs.artifact_id }}');
   const upload = steps.find(item => item.id === 'upload');
   assert.equal(upload.with['retention-days'], 1);
-  assert.equal(upload.with.path.trim().split('\n').length, 4);
+  assert.equal(upload.with.path.trim().split('\n').length, 3);
   assert.ok(!upload.with.path.includes('plan.json'));
+  assert.ok(!upload.with.path.includes('terraform.tfplan'));
+  for (const id of ['private-download', 'private-upload']) {
+    const command = steps.find(item => item.id === id).run;
+    assert.match(command, /--auth-mode login/);
+    assert.match(command, /--output none/);
+    assert.ok(!command.includes('account-key'));
+  }
+  assert.match(steps.find(item => item.id === 'storage-private').run, /properties.publicAccess/);
+  assert.ok(steps.indexOf(steps.find(item => item.id === 'private-verify')) <
+    steps.indexOf(steps.find(item => item.id === 'apply')));
   const plan = steps.find(item => item.id === 'plan');
   assert.match(plan.run, /-var-file="\$TF_VARS_FILE"/);
   const apply = steps.find(item => item.id === 'apply');
@@ -233,7 +253,7 @@ test('workflow contract: exact PR commands, immutable checkout and metadata-only
   assert.deepEqual(reporter.needs, ['admission', 'terraform']);
   assert.match(reporter.if, /always\(\)/);
   assert.match(reporter.if, /github\.event\.issue\.pull_request/);
-  assert.deepEqual(reporter.permissions, { 'pull-requests': 'write' });
+  assert.deepEqual(reporter.permissions, { 'pull-requests': 'write', statuses: 'write' });
   assert.equal(reporter.steps.length, 1);
   assert.ok(!reporter.steps[0].uses.startsWith('actions/checkout'));
   const cleanup = workflow.jobs['release-lock'];
@@ -242,6 +262,26 @@ test('workflow contract: exact PR commands, immutable checkout and metadata-only
   assert.equal(cleanup.permissions.contents, undefined);
   assert.equal(cleanup.steps.length, 1);
   assert.ok(!cleanup.steps[0].uses.startsWith('actions/checkout'));
+});
+
+test('private plan storage rejects anonymous container access and storage-check failures', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'private-plan-storage-'));
+  try {
+    const az = path.join(directory, 'az');
+    fs.writeFileSync(az, '#!/bin/sh\nif [ "$MOCK_ACCESS" = "error" ]; then exit 1; fi\nprintf "%s\\n" "$MOCK_ACCESS"\n', { mode: 0o700 });
+    const check = steps.find(item => item.id === 'storage-private').run;
+    for (const access of ['null', '"blob"', '"container"', 'error']) {
+      const result = spawnSync('bash', ['-c', `set -euo pipefail\n${check}`], {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, MOCK_ACCESS: access,
+          TF_STATE_STORAGE_ACCOUNT: 'offline', TF_STATE_CONTAINER: 'offline' }
+      });
+      assert.ifError(result.error);
+      assert.equal(result.status === 0, access === 'null', access);
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true });
+  }
 });
 
 test('untrusted comments cannot enter the privileged shared concurrency queue', async () => {
@@ -273,6 +313,88 @@ test('untrusted comments cannot enter the privileged shared concurrency queue', 
   const f = fixture();
   await script(name, f);
   assert.equal(f.outputs.authorized, 'true');
+});
+
+test('each recognized command receives eyes and apply is rejected before admission until plan completes', async () => {
+  const name = workflow.jobs.admission.steps[0].name;
+  await withEnv({ GITHUB_SERVER_URL: 'https://github.com' }, async () => {
+    for (const command of ['terraform plan', 'terraform apply']) {
+      const f = fixture(command);
+      await script(name, f);
+      assert.equal(f.outputs.authorized, 'true');
+      assert.deepEqual(f.reactions, [{ ...repo, comment_id: 654, content: 'eyes' }]);
+    }
+    for (const mutate of [
+      f => { f.state.statuses = []; },
+      f => { f.state.statuses[0].state = 'pending'; },
+      f => { f.state.statuses[0].state = 'failure'; },
+      f => { f.state.statuses[0].creator.login = 'commenter'; },
+      f => { f.state.run.status = 'in_progress'; },
+      f => { f.state.run.conclusion = 'failure'; },
+      f => { f.state.run.head_sha = head; }
+    ]) {
+      const f = fixture('terraform apply');
+      mutate(f);
+      await assert.rejects(script(name, f), /plan/i);
+      assert.equal(f.outputs.authorized, undefined);
+      assert.equal(f.reactions.length, 1);
+      assert.deepEqual(f.labels, []);
+      assert.deepEqual(f.writes, []);
+    }
+    const f = fixture();
+    f.github.rest.reactions.createForIssueComment = async () => { throw new Error('Reaction API unavailable'); };
+    await assert.rejects(script(name, f), /Reaction API unavailable/);
+    assert.equal(f.outputs.authorized, undefined);
+    assert.match(f.outputs.reason, /Reaction API unavailable/);
+  });
+});
+
+test('queued commands invalidate old merge eligibility and a queued replan prevents applying the old plan', async () => {
+  const name = workflow.jobs.admission.steps[0].name;
+  await withEnv({ GITHUB_SERVER_URL: 'https://github.com' }, async () => {
+    const planning = fixture();
+    await script(name, planning);
+    assert.deepEqual(planning.writes.map(value => value.context), [
+      'Terraform merge gate', 'Terraform apply', 'Terraform plan'
+    ]);
+    assert.ok(planning.writes.every(value => value.state === 'pending' && value.sha === head));
+    assert.equal(planning.outputs.invalidated, 'true');
+    const applying = fixture('terraform apply');
+    applying.state.statuses.unshift({ ...planning.writes.at(-1), creator: { login: 'github-actions[bot]' } });
+    await assert.rejects(script(name, applying), /plan first/);
+    assert.equal(applying.outputs.authorized, undefined);
+    assert.deepEqual(applying.writes, []);
+    const changed = fixture();
+    changed.state.pr.head.sha = 'c'.repeat(40);
+    await withEnv({ ADMISSION_SHA: head }, () =>
+      assert.rejects(script(authorize, changed), /head changed while.*queued/));
+    assert.equal(changed.outputs.sha, undefined);
+    assert.deepEqual(changed.labels, []);
+  });
+});
+
+test('partial pre-queue status failures are explicitly finalized without authorizing Azure execution', async () => {
+  const f = fixture();
+  f.github.rest.repos.createCommitStatus = async value => {
+    if (value.context === 'Terraform apply') throw new Error('Status API unavailable');
+    f.writes.push(value);
+  };
+  await withEnv({ GITHUB_SERVER_URL: 'https://github.com' }, async () => {
+    await assert.rejects(script(workflow.jobs.admission.steps[0].name, f), /Status API unavailable/);
+    assert.equal(f.outputs.authorized, undefined);
+    assert.equal(f.outputs.invalidated, 'true');
+    await withEnv({
+      ADMISSION_RESULT: 'failure', ADMISSION_REASON: f.outputs.reason,
+      ADMISSION_INVALIDATED: f.outputs.invalidated, ADMISSION_SHA: head,
+      TERRAFORM_RESULT: 'skipped', COMMAND_RESULT: '', COMMAND_REASON: '',
+      PR_SHA: head, CHANGE_SUMMARY: ''
+    }, () => script(report, f));
+    assert.deepEqual(f.writes.filter(value => value.state === 'failure').map(value => value.context),
+      ['Terraform plan', 'Terraform merge gate']);
+    assert.ok(f.writes.every(value => value.sha === head && value.state !== 'success'));
+    assert.match(f.comments[0].body, /terraform plan: rejected/);
+    assert.deepEqual(f.labels, []);
+  });
 });
 
 test('authorization and all-state label locking reject untrusted or stale requests', async () => {
@@ -321,6 +443,7 @@ test('apply selects only the latest successful trusted run and exact artifact', 
     ['unsafe run number', f => { f.state.statuses[0].target_url = runUrl.replace('123', '99999999999999999999'); }],
     ['wrong workflow', f => { f.state.run.workflow_id = 99; }],
     ['wrong workflow path', f => { f.state.run.path = '.github/workflows/terraform-plan.yml'; }],
+    ['different PR plan run', f => { f.state.run.display_title = 'Terraform plan - PR #8'; }],
     ['wrong repository', f => { f.state.run.repository.full_name = 'other/repo'; }],
     ['manual execution', f => { f.state.run.event = 'workflow_dispatch'; }],
     ['wrong workflow branch', f => { f.state.run.head_branch = 'feature'; }],
@@ -329,8 +452,9 @@ test('apply selects only the latest successful trusted run and exact artifact', 
     ['failed run', f => { f.state.run.conclusion = 'failure'; }],
     ['canonical URL mismatch', f => { f.state.run.html_url = 'https://example.com'; }],
     ['missing artifact', f => { f.state.artifacts = []; }],
-    ['different PR artifact', f => { f.state.artifacts[0].name = `terraform-plan-8-${head}`; }],
-    ['different SHA artifact', f => { f.state.artifacts[0].name = `terraform-plan-7-${base}`; }],
+    ['different PR artifact', f => { f.state.artifacts[0].name = `terraform-plan-metadata-8-${head}`; }],
+    ['different SHA artifact', f => { f.state.artifacts[0].name = `terraform-plan-metadata-7-${base}`; }],
+    ['old public binary artifact', f => { f.state.artifacts[0].name = `terraform-plan-7-${head}`; }],
     ['expired artifact', f => { f.state.artifacts[0].expired = true; }],
     ['missing digest', f => { delete f.state.artifacts[0].digest; }],
     ['ambiguous artifact', f => { f.state.artifacts.push({ ...f.state.artifacts[0] }); }]
@@ -404,7 +528,7 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
         assert.equal(f.exported.ARM_CLIENT_ID, deploymentConfiguration.azure_client_id);
         assert.equal(f.exported.TF_STATE_KEY, deploymentConfiguration.backend_key);
       });
-      fs.writeFileSync(path.join(temp, 'terraform.tfplan'), 'saved binary plan');
+      fs.writeFileSync(path.join(temp, 'terraform.tfplan'), 'PRIVATE-PLAN-CREDENTIAL');
       fs.writeFileSync(path.join(root, '.terraform.lock.hcl'), 'matching lockfile');
       const savedSummary = {
         ...noOpSummary, counts: { ...noOpSummary.counts, add: 1 },
@@ -419,9 +543,25 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
       const downloaded = path.join(temp, 'terraform-plan');
       const manifestPath = path.join(downloaded, 'manifest.json');
       const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+      assert.equal(manifest.plan_blob, `terraform-plans/pr-7/${head}/123-1.tfplan`);
+      assert.deepEqual(fs.readdirSync(downloaded).sort(), ['.terraform.lock.hcl', 'changes.json', 'manifest.json']);
+      for (const file of fs.readdirSync(downloaded)) {
+        assert.ok(!fs.readFileSync(path.join(downloaded, file), 'utf8').includes('PRIVATE-PLAN-CREDENTIAL'));
+      }
       const applyEnv = { COMMAND: 'apply', PLAN_RUN_ID: '123', PLAN_ATTEMPT: '1' };
       await withEnv(applyEnv, async () => {
         await script(metadata, f);
+        assert.equal(f.outputs.plan_blob, manifest.plan_blob);
+        const privatePlan = path.join(downloaded, 'terraform.tfplan');
+        await assert.rejects(script('Verify the private saved-plan digest', f), /missing/);
+        fs.writeFileSync(privatePlan, 'PRIVATE-PLAN-CREDENTIAL');
+        await script('Verify the private saved-plan digest', f);
+        fs.writeFileSync(privatePlan, 'tampered');
+        await assert.rejects(script('Verify the private saved-plan digest', f), /digest mismatch/);
+        fs.unlinkSync(privatePlan);
+        fs.symlinkSync(path.join(temp, 'terraform.tfplan'), privatePlan);
+        await assert.rejects(script('Verify the private saved-plan digest', f), /regular file/);
+        fs.unlinkSync(privatePlan);
         assert.deepEqual(JSON.parse(f.outputs.summary), savedSummary);
         const applied = fixture('terraform apply');
         await withEnv(resultEnv(JSON.parse(f.outputs.summary), {
@@ -474,7 +614,12 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
         await assert.rejects(script(metadata, f), /changed/);
         manifest.snapshot.pr_number = 7;
         fs.writeFileSync(manifestPath, JSON.stringify(manifest));
-        for (const file of ['terraform.tfplan', '.terraform.lock.hcl', 'changes.json']) {
+        manifest.plan_blob = 'platform.tfstate';
+        fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+        await assert.rejects(script(metadata, f), /changed/);
+        manifest.plan_blob = `terraform-plans/pr-7/${head}/123-1.tfplan`;
+        fs.writeFileSync(manifestPath, JSON.stringify(manifest));
+        for (const file of ['.terraform.lock.hcl', 'changes.json']) {
           const target = path.join(downloaded, file);
           const original = fs.readFileSync(target);
           fs.writeFileSync(target, 'tampered');
@@ -482,7 +627,7 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
           fs.writeFileSync(target, original);
         }
         fs.writeFileSync(path.join(downloaded, 'terraform.tfstate'), 'must not upload state');
-        await assert.rejects(script(metadata, f), /only the plan/);
+        await assert.rejects(script(metadata, f), /only the lockfile/);
         fs.unlinkSync(path.join(downloaded, 'terraform.tfstate'));
         await withEnv({ TF_VERSION: '' }, async () => {
           await assert.rejects(script(metadata, f), /not configured/);
@@ -517,6 +662,8 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
       await assert.rejects(script(metadata, f), /only supported non-secret runner fields/);
       saveConfig({ ...deploymentConfiguration, backend_container: 'tfstate\nTF_STATE_KEY=other' });
       await assert.rejects(script(metadata, f), /not configured/);
+      saveConfig({ ...deploymentConfiguration, backend_key: 'terraform-plans/state.tfstate' });
+      await assert.rejects(script(metadata, f), /reserved plan-blob namespace/);
       saveConfig({ ...deploymentConfiguration, azure_client_id: 'not-a-uuid' });
       await assert.rejects(script(metadata, f), /must be a UUID/);
       fs.writeFileSync(configPath, 'not-json');
@@ -589,6 +736,18 @@ test('execution-time gates recheck head, main, permissions and exclusive lock', 
       mutate(bad);
       await assert.rejects(script(recheck, bad));
     }
+    await withEnv({ COMMAND: 'apply', PLAN_RUN_ID: '123', GITHUB_SERVER_URL: 'https://github.com' }, async () => {
+      await script(recheck, f);
+      for (const mutate of [
+        bad => { bad.state.statuses[0].state = 'pending'; },
+        bad => { bad.state.statuses[0].target_url = runUrl.replace('123', '999'); }
+      ]) {
+        const bad = fixture('terraform apply');
+        bad.state.locks = [{ number: 7 }];
+        mutate(bad);
+        await assert.rejects(script(recheck, bad), /plan changed or a replan was requested/);
+      }
+    });
   });
 });
 
@@ -597,6 +756,7 @@ test('status transitions never credit a new SHA, failed/cancelled or incomplete 
     PR_SHA: head, BASE_SHA: base, COMMAND: 'plan',
     GITHUB_SERVER_URL: 'https://github.com', STARTED: 'true',
     JOB_STATUS: 'success', PLAN_OUTCOME: 'success', UPLOAD_OUTCOME: 'success',
+    PRIVATE_UPLOAD_OUTCOME: 'success',
     APPLY_OUTCOME: 'skipped', REJECTION: '',
     STEP_RESULTS: JSON.stringify({ request: { outcome: 'success' }, upload: { outcome: 'success' } })
   };
@@ -604,7 +764,7 @@ test('status transitions never credit a new SHA, failed/cancelled or incomplete 
     const f = fixture();
     await script('Invalidate required statuses', f);
     assert.deepEqual(f.writes.map(item => [item.context, item.state]), [
-      ['Terraform apply', 'pending'], ['Terraform plan', 'pending']
+      ['Terraform merge gate', 'pending'], ['Terraform apply', 'pending'], ['Terraform plan', 'pending']
     ]);
     assert.ok(f.writes.every(item => item.sha === head));
     assert.equal(f.outputs.started, 'true');
@@ -627,6 +787,11 @@ test('status transitions never credit a new SHA, failed/cancelled or incomplete 
       await script(finish, bad);
       assert.equal(bad.writes[0].state, 'failure');
     });
+    await withEnv({ PRIVATE_UPLOAD_OUTCOME: 'failure' }, async () => {
+      const bad = fixture();
+      await script(finish, bad);
+      assert.equal(bad.writes[0].state, 'failure');
+    });
     const moved = fixture();
     moved.state.pr.head.sha = base;
     await script(finish, moved);
@@ -636,7 +801,7 @@ test('status transitions never credit a new SHA, failed/cancelled or incomplete 
     await withEnv({ COMMAND: 'apply', APPLY_OUTCOME: 'success' }, async () => {
       const applied = fixture('terraform apply');
       await script('Invalidate required statuses', applied);
-      assert.deepEqual(applied.writes.map(item => item.context), ['Terraform apply']);
+      assert.deepEqual(applied.writes.map(item => item.context), ['Terraform merge gate', 'Terraform apply']);
       await script(finish, applied);
       assert.equal(applied.writes.at(-1).state, 'success');
     });
@@ -893,6 +1058,7 @@ test('a required-status API failure still gives the independent reporter a usefu
   await withEnv({
     STARTED: 'true', PR_SHA: head, BASE_SHA: base, REJECTION: '',
     JOB_STATUS: 'success', PLAN_OUTCOME: 'success', UPLOAD_OUTCOME: 'success',
+    PRIVATE_UPLOAD_OUTCOME: 'success',
     APPLY_OUTCOME: 'skipped', STEP_RESULTS: JSON.stringify({ request: { outcome: 'success' } })
   }, async () => {
     await assert.rejects(script(finish, f), /Resource not accessible/);
@@ -921,6 +1087,7 @@ test('github-script reserved result overwrite cannot erase command outcomes prop
         JOB_STATUS: outcome === 'success' ? 'success' : 'failure',
         PLAN_OUTCOME: outcome === 'success' ? 'success' : 'failure',
         UPLOAD_OUTCOME: outcome === 'success' ? 'success' : 'skipped',
+        PRIVATE_UPLOAD_OUTCOME: outcome === 'success' ? 'success' : 'skipped',
         APPLY_OUTCOME: outcome === 'success' ? 'success' : 'failure',
         STEP_RESULTS: JSON.stringify({ request: { outcome: outcome === 'rejected' ? 'failure' : 'success' } })
       }, () => script(finish, f));

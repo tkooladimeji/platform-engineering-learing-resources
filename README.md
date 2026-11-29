@@ -10,6 +10,10 @@ free-tier Cosmos DB for NoSQL account for the stock-management services.
 
 Use the existing [Terraform PR command workflow](docs/terraform-comments.md) for
 all cloud plans and applies, with the shared `platform.tfstate` backend.
+The conditional `Terraform merge gate` requires plan then apply for infrastructure
+PRs, while documentation-only PRs pass without Azure execution. Exact command
+comments receive an `eyes` reaction when processing starts. Binary saved plans
+stay in private Azure Blob storage; only safe metadata is published to Actions.
 The repository-root Terraform files are legacy examples, not the deployment root.
 
 See [Cosmos DB setup](docs/cosmosdb.md) for the required account name, explicit

@@ -1,0 +1,170 @@
+name: Terraform PR merge gate
+
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft, edited]
+  push:
+    branches: [main]
+  workflow_run:
+    workflows: [Terraform PR commands]
+    types: [requested, in_progress, completed]
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+  actions: read
+
+concurrency:
+  group: terraform-merge-gate
+  cancel-in-progress: false
+
+jobs:
+  evaluate:
+    name: Evaluate Terraform merge requirements
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Evaluate every open main-branch PR without checking out code
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const repo = context.repo;
+            const fullName = `${repo.owner}/${repo.repo}`;
+            const runPrefix = `${process.env.GITHUB_SERVER_URL}/${fullName}/actions/runs/`;
+            const targetUrl = `${runPrefix}${context.runId}`;
+            const statusContext = 'Terraform merge gate';
+            const infrastructure = name =>
+              name.startsWith('deployments/') || name.startsWith('modules/') ||
+              /(?:^|\/)(?:[^/]+\.tf(?:\.json)?|[^/]+\.tfvars(?:\.json)?|\.terraform\.lock\.hcl)$/.test(name) ||
+              name === '.github/terraform-merge-ruleset.json' ||
+              /^\.github\/workflows\/[^/]+\.ya?ml$/.test(name);
+            const prs = await github.paginate(github.rest.pulls.list, {
+              ...repo, state: 'open', base: 'main', per_page: 100
+            });
+            for (const item of prs) {
+              const sha = item.head.sha;
+              const publish = (state, description) => github.rest.repos.createCommitStatus({
+                ...repo, sha, context: statusContext, state, target_url: targetUrl,
+                description: description.slice(0, 140)
+              });
+              try {
+                await publish('pending', 'Checking infrastructure changes and Terraform phases.');
+                const { data: pr } = await github.rest.pulls.get({
+                  ...repo, pull_number: item.number
+                });
+                if (pr.state !== 'open' || pr.draft || pr.base.ref !== 'main' ||
+                    pr.head.sha !== sha || pr.base.repo.full_name !== fullName) {
+                  throw new Error('PR changed or is not ready for merge; update or mark it ready.');
+                }
+                const files = await github.paginate(github.rest.pulls.listFiles, {
+                  ...repo, pull_number: pr.number, per_page: 100
+                });
+                if (!Number.isSafeInteger(pr.changed_files) || files.length !== pr.changed_files ||
+                    !files.every(file => typeof file.filename === 'string' && file.filename &&
+                      (file.previous_filename === undefined || typeof file.previous_filename === 'string'))) {
+                  throw new Error('GitHub did not return the complete changed-file list; cannot safely skip Terraform.');
+                }
+                const needsTerraform = files.some(file =>
+                  infrastructure(file.filename) ||
+                  (file.previous_filename !== undefined && infrastructure(file.previous_filename)));
+                const labels = await github.paginate(github.rest.issues.listLabelsOnIssue, {
+                  ...repo, issue_number: pr.number, per_page: 100
+                });
+                const ownsPlatformLock = labels.some(label => label.name === 'terraform-platform-lock');
+                if (!needsTerraform && !ownsPlatformLock) {
+                  const { data: live } = await github.rest.pulls.get({
+                    ...repo, pull_number: pr.number
+                  });
+                  const liveLabels = await github.paginate(github.rest.issues.listLabelsOnIssue, {
+                    ...repo, issue_number: pr.number, per_page: 100
+                  });
+                  if (live.state !== 'open' || live.draft || live.head.sha !== sha || live.base.ref !== 'main') {
+                    throw new Error('PR changed while checking files; retry the gate.');
+                  }
+                  if (liveLabels.some(label => label.name === 'terraform-platform-lock')) {
+                    throw new Error('A Terraform command acquired the platform lock; complete plan and apply before merge.');
+                  }
+                  await publish('success', 'No infrastructure-affecting files changed; Terraform is not required.');
+                  continue;
+                }
+                if (pr.head.repo?.full_name !== fullName) {
+                  throw new Error('Infrastructure changes must use a same-repository branch for authorized Terraform commands.');
+                }
+                const { data: main } = await github.rest.repos.getBranch({ ...repo, branch: 'main' });
+                const { data: comparison } = await github.rest.repos.compareCommitsWithBasehead({
+                  ...repo, basehead: `${main.commit.sha}...${sha}`
+                });
+                if (pr.base.sha !== main.commit.sha || !['ahead', 'identical'].includes(comparison.status)) {
+                  throw new Error('Update this branch with current main, then run a fresh Terraform plan.');
+                }
+                const statuses = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+                  ...repo, ref: sha, per_page: 100
+                });
+                const { data: definition } = await github.rest.actions.getWorkflow({
+                  ...repo, workflow_id: 'terraform-comments.yml'
+                });
+                const selected = [];
+                let waiting = false;
+                for (const phase of ['plan', 'apply']) {
+                  const status = statuses.find(value => value.context === `Terraform ${phase}`);
+                  if (!status || status.state !== 'success') {
+                    await publish(status?.state === 'pending' ? 'pending' : 'failure',
+                      phase === 'plan' ? 'Infrastructure changes: run terraform plan and wait for success.'
+                        : 'Plan succeeded: run terraform apply and wait for success.');
+                    waiting = true;
+                    break;
+                  }
+                  const runId = status.target_url?.startsWith(runPrefix)
+                    ? status.target_url.slice(runPrefix.length) : '';
+                  if (status.creator?.login !== 'github-actions[bot]' ||
+                      !/^[1-9][0-9]*$/.test(runId) || !Number.isSafeInteger(Number(runId))) {
+                    throw new Error(`Terraform ${phase} status is not from the trusted command workflow.`);
+                  }
+                  const { data: run } = await github.rest.actions.getWorkflowRun({
+                    ...repo, run_id: Number(runId)
+                  });
+                  if (run.workflow_id !== definition.id ||
+                      run.path !== '.github/workflows/terraform-comments.yml' ||
+                      run.display_title !== `Terraform ${phase} - PR #${pr.number}` ||
+                      run.repository.full_name !== fullName || run.event !== 'issue_comment' ||
+                      run.head_branch !== 'main' || run.head_sha !== main.commit.sha ||
+                      run.html_url !== status.target_url) {
+                    throw new Error(`Terraform ${phase} must come from the current main-branch command workflow.`);
+                  }
+                  if (run.status !== 'completed') {
+                    await publish('pending', `Waiting for the complete Terraform ${phase} workflow.`);
+                    waiting = true;
+                    break;
+                  }
+                  if (run.conclusion !== 'success') {
+                    throw new Error(`Terraform ${phase} workflow did not succeed; rerun the required phase.`);
+                  }
+                  selected.push({ status });
+                }
+                if (waiting) continue;
+                const planTime = Date.parse(selected[0].status.created_at);
+                const applyTime = Date.parse(selected[1].status.created_at);
+                if (!Number.isFinite(planTime) || !Number.isFinite(applyTime) || applyTime < planTime) {
+                  throw new Error('Apply must follow the latest successful plan; run a fresh plan and apply.');
+                }
+                const { data: live } = await github.rest.pulls.get({ ...repo, pull_number: pr.number });
+                const { data: liveMain } = await github.rest.repos.getBranch({ ...repo, branch: 'main' });
+                const latest = await github.paginate(github.rest.repos.listCommitStatusesForRef, {
+                  ...repo, ref: sha, per_page: 100
+                });
+                if (live.state !== 'open' || live.draft || live.head.sha !== sha ||
+                    live.base.sha !== main.commit.sha || liveMain.commit.sha !== main.commit.sha ||
+                    selected.some(({ status }) => {
+                      const current = latest.find(value => value.context === status.context);
+                      return current?.id !== status.id || current?.state !== 'success';
+                    })) {
+                  throw new Error('PR, main or Terraform phases changed during evaluation; run a fresh gate.');
+                }
+                await publish('success', 'Infrastructure changes have a successful plan followed by a successful apply.');
+              } catch (error) {
+                core.error(`PR #${item.number}: ${error.message}`);
+                await publish('failure', error.message);
+              }
+            }

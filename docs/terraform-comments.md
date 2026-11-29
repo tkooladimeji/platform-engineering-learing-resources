@@ -1,6 +1,6 @@
 # Terraform PR commands
 
-In this private infrastructure repository, comment exactly `terraform plan` or
+In this infrastructure repository, comment exactly `terraform plan` or
 `terraform apply` on the PR conversation. Ordinary issues, edited comments and
 all other text do not run Terraform. Both the commenter and PR author must have
 current repository write, maintain or admin permission. Only open, non-draft,
@@ -129,6 +129,16 @@ authorization. Review all Terraform code/provider/module changes accordingly.
 An unprivileged admission job rejects untrusted commands before they can enter
 the shared concurrency queue or receive Azure OIDC permission. The serialized
 job checks live authorization again after waiting.
+Every recognized exact PR command receives an `eyes` reaction when admission
+starts processing it, including commands that are subsequently rejected. This
+acknowledges processing, not Azure execution or success. Reaction API failures
+are reported explicitly. Apply is rejected before entering the platform queue
+unless the latest plan status and originating workflow have completed successfully;
+the serialized job still performs the full artifact, base, lock and input checks.
+Authorized commands invalidate merge eligibility before joining the platform queue.
+A queued replan also invalidates the old plan, so an apply cannot overtake it using
+an earlier successful plan. A changed PR head while queued requires a fresh command;
+failed admission/status writes are reported explicitly.
 
 Planning acquires and retains the label, blocking every other PR (including
 closed, unmerged PRs holding it). Qualified command jobs and metadata-only merge
@@ -138,7 +148,8 @@ with a newer one; it is not a FIFO queue. Re-submit a command if a pending job
 is cancelled. A cancelled active run reports failure when its final step can
 run; otherwise required statuses remain pending, never success.
 
-A new plan marks **both** `Terraform plan` and `Terraform apply` pending on the
+A new command first invalidates `Terraform merge gate`. A new plan also marks
+**both** `Terraform plan` and `Terraform apply` pending on the
 actual PR head commit, invalidating a previous apply even on that same commit.
 Review the Terraform plan in the linked workflow log before requesting apply.
 Apply accepts only the latest successful plan status from this workflow, verifies
@@ -149,14 +160,37 @@ variable-file path/content hash, Terraform version and run attempt. Artifact SHA
 validation is fatal; manifest hashes also protect the plan, lockfile and safe
 resource-change summary.
 
-Only four explicit files (plan, lockfile, manifest, whitelisted `changes.json`)
-are uploaded for one
-day. No state files or working directory are uploaded. Plans may include
-sensitive values: keep the repository private and restrict Actions/log/artifact
-access. Expiry, new code, changed main/variables/backend, failed or rerun plans
+Binary saved plans may contain sensitive provider/state values. They are stored
+only in the existing **private Azure Blob container**, under
+`terraform-plans/pr-<number>/<head-sha>/<run-id>-<attempt>.tfplan`, never uploaded
+to GitHub Actions. The workflow uses Azure OIDC and `--auth-mode login`, not
+storage keys, and verifies anonymous container access is disabled before plan/apply.
+Uploads cannot overwrite an existing plan blob.
+Backend state keys cannot use the reserved `terraform-plans/` namespace.
+
+Only the provider lockfile, manifest and whitelisted `changes.json` are uploaded
+to GitHub Actions for one day. These are deliberately non-sensitive metadata:
+the manifest includes configuration identifiers/hashes, a private blob name and
+the plan digest, never the plan contents or credentials. Apply downloads the
+exact trusted metadata artifact, validates its bindings, downloads only its
+expected namespaced private blob, then verifies the binary SHA-256 before init
+or execution. It cannot substitute a state blob or an arbitrary blob path.
+
+No state files or working directory are uploaded. Public repositories have public
+logs/metadata: do not put secrets in Terraform resource names, non-sensitive
+outputs or configuration files. Keep computed secrets marked sensitive and review
+provider/module changes. Old binary-plan artifact formats require a fresh plan.
+Expiry, new code, changed main/variables/backend, failed or rerun plans
 require a fresh successful plan. The PR head/base/authorization/label are
 rechecked before execution; changes during execution never credit a new SHA.
 Terraform's saved-plan/state checks reject stale remote state.
+
+The existing state identity's **Storage Blob Data Contributor** permission also
+covers private plan upload/download. No new storage account/container or PAT is
+created. Metadata expires after one day; private blobs remain until separately
+cleaned up and incur normal Blob storage charges. Remove only expired/unneeded
+blobs under `terraform-plans/` after reconciling any partial apply. Never delete
+state blobs or the state container as plan cleanup.
 
 ## Result comments
 
@@ -194,16 +228,44 @@ are intentionally visible in the PR summary.
 
 ## Merge requirements
 
-After the workflow is on `main`, an administrator must configure a branch rule
-or ruleset requiring **`Terraform plan`** and **`Terraform apply`**, selecting
-**GitHub Actions** as their expected source, on every PR into `main`. Require
-branches to be up to date, require PRs, disallow direct pushes and configure
-**no bypass** (including administrators). If necessary, use an approved real
-infrastructure PR to register the status names first. This setup is not performed
-by the workflow. Private-repository branch protections/rulesets depend on the
-account's GitHub plan (typically Pro/Team/Enterprise); without supported and
-configured enforcement, successful statuses are visibility, not a merge gate.
-The workflow intentionally applies **before merge**, not after.
+The trusted-main `terraform-pr-gate.yml` workflow evaluates every open PR into
+`main`, without checking out PR code or receiving Azure/OIDC access. It runs on
+PR creation/updates, main pushes and command-workflow progress/completion. Its
+queue is separate from the Azure platform queue.
+
+Infrastructure-affecting files include `deployments/`, `modules/`, Terraform
+source/variable/lock files anywhere, GitHub workflow definitions and the
+tracked merge-ruleset definition. Renamed-away and removed files count too.
+Workflow definitions count regardless of their name so a differently named
+infrastructure-execution workflow cannot skip the gate.
+An incomplete GitHub file list fails closed. Documentation-only PRs pass without
+plan/apply; this includes documentation-only fork PRs. Infrastructure fork PRs
+must be moved to a same-repository branch for the authorized command protocol.
+If a PR holds the platform lock after an explicit Terraform command, it must
+complete plan/apply even when its files are documentation-only. Merging must not
+release a lock protecting an incomplete operation.
+
+Infrastructure PRs require a successful trusted plan **first**, followed by a
+successful trusted apply for that commit and current main. Pending/failed phases,
+untrusted statuses, stale main, an earlier apply or a new replan cannot satisfy
+the gate. Even no-op plans require an explicit successful apply for an
+infrastructure-affecting PR. The workflow intentionally applies **before merge**.
+The gate checks file changes conservatively; it does not run a speculative plan
+or automatically provision anything.
+
+After both workflows reach `main`, configure the tracked
+`.github/terraform-merge-ruleset.json` as an active repository ruleset. It requires
+only **`Terraform merge gate`**, with **GitHub Actions** (integration ID 15368) as
+its source, up-to-date branches, PRs and no bypass actors. Do not additionally
+require `Terraform plan` and `Terraform apply` unconditionally: that would block
+documentation-only PRs. Preserve existing unrelated rulesets/checks.
+
+Bootstrap the workflows through a reviewed workflow-only PR before enabling the
+required gate. Enabling it first would require a status that the default-branch
+workflow cannot yet produce. Rule configuration is an administrator operation,
+not an action using a PAT or elevated workflow token. Public repositories support
+these rules; private repositories may require a paid GitHub plan. Statuses alone
+do not enforce merging until the rule is active.
 
 The label is removed only after a confirmed merge into `main`. Closing an
 unmerged PR, failures and partial applies never unlock or roll back resources.
@@ -215,7 +277,8 @@ confirm the merge and reconcile before removing a lingering lock.
 
 ## Offline workflow checks
 
-Run `node --test tests/terraform-comments.test.cjs` with Node 22+ and Ruby
-(standard-library YAML parser), and `actionlint .github/workflows/terraform-comments.yml`.
+Run `node --test tests/terraform-comments.test.cjs tests/terraform-pr-gate.test.cjs`
+with Node 22+ and Ruby (standard-library YAML parser), and
+`actionlint .github/workflows/terraform-comments.yml .github/workflows/terraform-pr-gate.yml`.
 These checks exercise the actual embedded workflow JavaScript with mocked GitHub
 APIs and temporary plan files; they never contact Azure or execute Terraform.
