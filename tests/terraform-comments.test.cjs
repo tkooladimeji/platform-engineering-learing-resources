@@ -22,9 +22,13 @@ const deploymentConfiguration = {
   azure_tenant_id: '22222222-2222-2222-2222-222222222222',
   subscription_id: '33333333-3333-3333-3333-333333333333',
   backend_storage_account: 'stateaccount', backend_container: 'tfstate',
-  backend_key: 'platform.tfstate', resource_group_name: 'rg-platform-engineering',
+  backend_key: 'platform.tfstate'
+};
+const terraformVariables = {
+  resource_group_name: 'rg-platform-engineering',
   location: 'eastus', acr_name: 'sharedacr', cosmos_account_name: 'stockroom-test',
-  cosmos_allowed_ip_ranges: ['8.8.8.8/32']
+  cosmos_allowed_ip_ranges: ['8.8.8.8/32'],
+  future_module: { enabled: true, replicas: 2, zones: ['zone-a'] }
 };
 const inputs = {
   TF_ENVIRONMENT: 'dev',
@@ -218,6 +222,13 @@ test('workflow contract: exact PR commands, immutable checkout and metadata-only
   assert.equal(upload.with['retention-days'], 1);
   assert.equal(upload.with.path.trim().split('\n').length, 4);
   assert.ok(!upload.with.path.includes('plan.json'));
+  const plan = steps.find(item => item.id === 'plan');
+  assert.match(plan.run, /-var-file="\$TF_VARS_FILE"/);
+  const apply = steps.find(item => item.id === 'apply');
+  assert.ok(!apply.run.includes('-var-file'), 'Apply must use only the verified saved plan.');
+  const loader = steps.find(item => item.id === 'metadata').with.script;
+  assert.ok(!loader.includes('cosmos'), 'The runner must not contain module-specific inputs.');
+  assert.ok(!loader.includes('aks'), 'Future modules must not require workflow changes.');
   const reporter = workflow.jobs.report;
   assert.deepEqual(reporter.needs, ['admission', 'terraform']);
   assert.match(reporter.if, /always\(\)/);
@@ -350,10 +361,15 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
   fs.mkdirSync(configDirectory);
   const configPath = path.join(configDirectory, 'dev.json');
   const saveConfig = value => fs.writeFileSync(configPath, JSON.stringify(value));
+  const variablePath = path.join(configDirectory, 'dev.tfvars.json');
+  const saveVariables = value => fs.writeFileSync(variablePath, JSON.stringify(value));
   saveConfig(deploymentConfiguration);
+  saveVariables(terraformVariables);
   fs.writeFileSync(path.join(configDirectory, 'prod.json'), JSON.stringify({
-    ...deploymentConfiguration, backend_key: 'prod/platform.tfstate',
-    resource_group_name: 'rg-platform-engineering-prod', cosmos_account_name: 'stockroom-prod'
+    ...deploymentConfiguration, backend_key: 'prod/platform.tfstate'
+  }));
+  fs.writeFileSync(path.join(configDirectory, 'prod.tfvars.json'), JSON.stringify({
+    ...terraformVariables, resource_group_name: 'rg-platform-engineering-prod'
   }));
   for (const file of ['main.tf', 'providers.tf', 'backend.tf', 'variables.tf']) {
     fs.writeFileSync(path.join(root, file), 'mock Terraform configuration');
@@ -369,9 +385,20 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
       assert.equal(f.exported.ARM_CLIENT_ID, deploymentConfiguration.azure_client_id);
       assert.equal(f.exported.ARM_SUBSCRIPTION_ID, deploymentConfiguration.subscription_id);
       assert.equal(f.exported.TF_VAR_subscription_id, deploymentConfiguration.subscription_id);
-      assert.equal(f.exported.TF_VAR_resource_group_name, deploymentConfiguration.resource_group_name);
       assert.equal(f.exported.TF_STATE_KEY, 'platform.tfstate');
-      assert.equal(f.exported.TF_VAR_cosmos_allowed_ip_ranges, '["8.8.8.8/32"]');
+      assert.equal(f.exported.TF_VARS_FILE, 'environments/dev.tfvars.json');
+      assert.equal(f.exported.TF_VAR_environment, 'dev');
+      assert.equal(f.exported.TF_VAR_cosmos_allowed_ip_ranges, undefined);
+      const snapshot = JSON.parse(fs.readFileSync(path.join(temp, 'terraform-snapshot.json'), 'utf8'));
+      assert.equal(snapshot.variable_file, 'environments/dev.tfvars.json');
+      assert.equal(snapshot.variable_file_sha256, require('node:crypto')
+        .createHash('sha256').update(fs.readFileSync(variablePath)).digest('hex'));
+      // Existing flattened configuration stays usable until the new workflow reaches main.
+      saveConfig({ ...deploymentConfiguration, ...terraformVariables });
+      await script(metadata, f);
+      saveConfig({ ...deploymentConfiguration, location: 'different' });
+      await assert.rejects(script(metadata, f), /matching legacy Terraform variables/);
+      saveConfig(deploymentConfiguration);
       await withEnv({ ARM_CLIENT_ID: 'ignored-repo-setting', TF_STATE_KEY: 'ignored-repo-setting' }, async () => {
         await script(metadata, f);
         assert.equal(f.exported.ARM_CLIENT_ID, deploymentConfiguration.azure_client_id);
@@ -417,6 +444,26 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
           await assert.rejects(script(metadata, f), /changed/, key);
           saveConfig(deploymentConfiguration);
         }
+        for (const [key, value] of Object.entries(terraformVariables)) {
+          const changed = Array.isArray(value) ? ['9.9.9.9/32']
+            : value && typeof value === 'object' ? { ...value, replicas: 3 } : `${value}-changed`;
+          saveVariables({ ...terraformVariables, [key]: changed });
+          await assert.rejects(script(metadata, f), /changed/, key);
+          saveVariables(terraformVariables);
+        }
+        for (const [key, value] of Object.entries(terraformVariables.future_module)) {
+          const changed = typeof value === 'boolean' ? !value
+            : typeof value === 'number' ? value + 1 : [...value, 'zone-b'];
+          saveVariables({
+            ...terraformVariables,
+            future_module: { ...terraformVariables.future_module, [key]: changed }
+          });
+          await assert.rejects(script(metadata, f), /changed/, `future_module.${key}`);
+          saveVariables(terraformVariables);
+        }
+        fs.appendFileSync(variablePath, '\n');
+        await assert.rejects(script(metadata, f), /changed/, 'Variable file bytes must match exactly.');
+        saveVariables(terraformVariables);
         for (const key of ['PR_SHA', 'BASE_SHA', 'PLAN_RUN_ID', 'PLAN_ATTEMPT']) {
           await withEnv({ [key]: 'different' }, async () => {
             await assert.rejects(script(metadata, f), /changed/, key);
@@ -441,16 +488,33 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
           await assert.rejects(script(metadata, f), /not configured/);
         });
       });
-      for (const key of Object.keys(deploymentConfiguration).filter(key => key !== 'cosmos_allowed_ip_ranges')) {
+      for (const key of Object.keys(deploymentConfiguration)) {
         saveConfig({ ...deploymentConfiguration, [key]: '' });
         await assert.rejects(script(metadata, f), /not configured/);
       }
-      for (const value of ['not-json', [], {}, null, [''], [42]]) {
-        saveConfig({ ...deploymentConfiguration, cosmos_allowed_ip_ranges: value });
-        await assert.rejects(script(metadata, f), /nonempty JSON array/);
+      saveConfig(deploymentConfiguration);
+      for (const value of [[], null, 'not-an-object']) {
+        saveVariables(value);
+        await assert.rejects(script(metadata, f), /Terraform variables must be an object/);
       }
+      for (const key of ['subscription_id', 'environment', 'invalid.name']) {
+        saveVariables({ ...terraformVariables, [key]: 'override' });
+        await assert.rejects(script(metadata, f), /cannot override runner-owned/);
+      }
+      saveVariables({ ...terraformVariables, future_module: { nested: ['REPLACE_WITH_CONFIGURATION'] } });
+      await assert.rejects(script(metadata, f), /not configured/);
+      fs.writeFileSync(variablePath, 'not-json');
+      await assert.rejects(script(metadata, f), /Invalid JSON Terraform variable file/);
+      fs.unlinkSync(variablePath);
+      await assert.rejects(script(metadata, f), /Missing checked-in Terraform variable file/);
+      const linkedVariables = path.join(temp, 'linked.tfvars.json');
+      fs.writeFileSync(linkedVariables, JSON.stringify(terraformVariables));
+      fs.symlinkSync(linkedVariables, variablePath);
+      await assert.rejects(script(metadata, f), /Missing checked-in Terraform variable file/);
+      fs.unlinkSync(variablePath);
+      saveVariables(terraformVariables);
       saveConfig({ ...deploymentConfiguration, cosmos_key: 'must-not-be-accepted' });
-      await assert.rejects(script(metadata, f), /only supported non-secret fields/);
+      await assert.rejects(script(metadata, f), /only supported non-secret runner fields/);
       saveConfig({ ...deploymentConfiguration, backend_container: 'tfstate\nTF_STATE_KEY=other' });
       await assert.rejects(script(metadata, f), /not configured/);
       saveConfig({ ...deploymentConfiguration, azure_client_id: 'not-a-uuid' });
@@ -464,29 +528,32 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
         assert.rejects(script(metadata, f), /must select dev or prod/));
       const prodPath = path.join(configDirectory, 'prod.json');
       const production = {
-        ...deploymentConfiguration, backend_key: 'prod/platform.tfstate',
-        resource_group_name: 'rg-platform-engineering-prod', cosmos_account_name: 'stockroom-prod'
+        ...deploymentConfiguration, backend_key: 'prod/platform.tfstate'
       };
       for (const unsafe of [
-        { ...production, backend_key: deploymentConfiguration.backend_key },
-        { ...production, resource_group_name: deploymentConfiguration.resource_group_name }
+        { ...production, backend_key: deploymentConfiguration.backend_key }
       ]) {
         fs.writeFileSync(prodPath, JSON.stringify(unsafe));
         await withEnv({ TF_ENVIRONMENT: 'prod' }, () =>
-          assert.rejects(script(metadata, f), /must not reuse the dev backend state or resource group/));
+          assert.rejects(script(metadata, f), /must not reuse the dev backend state/));
       }
       fs.writeFileSync(prodPath, JSON.stringify(production));
       await withEnv({ TF_ENVIRONMENT: 'prod' }, async () => {
         await script(metadata, f);
         assert.equal(f.exported.TF_STATE_KEY, 'prod/platform.tfstate');
-        assert.equal(f.exported.TF_VAR_resource_group_name, production.resource_group_name);
+        assert.equal(f.exported.TF_VARS_FILE, 'environments/prod.tfvars.json');
+        assert.equal(f.exported.TF_VAR_environment, 'prod');
       });
       fs.copyFileSync(path.join(__dirname, '../deployments/platform/environments/prod.json'), prodPath);
+      fs.copyFileSync(path.join(__dirname, '../deployments/platform/environments/prod.tfvars.json'),
+        path.join(configDirectory, 'prod.tfvars.json'));
       await withEnv({ TF_ENVIRONMENT: 'prod' }, () =>
         assert.rejects(script(metadata, f), /not configured/));
       fs.copyFileSync(path.join(__dirname, '../deployments/platform/environments/dev.json'), configPath);
+      fs.copyFileSync(path.join(__dirname, '../deployments/platform/environments/dev.tfvars.json'), variablePath);
       await script(metadata, f);
       saveConfig(deploymentConfiguration);
+      saveVariables(terraformVariables);
       fs.writeFileSync(path.join(root, 'main.tf'), ' \n');
       await assert.rejects(script(metadata, f), /missing or empty/);
       fs.unlinkSync(path.join(root, 'main.tf'));

@@ -32,29 +32,59 @@ not GitHub repository-settings variables:
 | `backend_storage_account` | Existing Blob state storage account |
 | `backend_container` | Existing private state container |
 | `backend_key` | Environment's state blob key |
-| `resource_group_name` | Shared platform resource group in this environment |
-| `acr_name` | Globally unique shared registry name |
-| `location` | Deployment region, e.g. `eastus` |
-| `cosmos_account_name` | Globally unique Cosmos DB for NoSQL account name |
-| `cosmos_allowed_ip_ranges` | Required nonempty JSON array of explicit public IPv4 addresses/CIDRs |
 
-The workflow selects `dev.json` with its checked-in `TF_ENVIRONMENT: dev`.
-`prod.json` is an unconfigured future production template: replace its
+Resource inputs belong in standard Terraform variable files:
+`dev.tfvars.json` and `prod.tfvars.json` alongside the runner JSON files.
+Their top-level keys are Terraform root variable names. Terraform owns the types,
+defaults and resource-specific validation; the workflow has no ACR, Cosmos or AKS
+input schema. Add future module settings to the selected variable file and declare
+the corresponding Terraform root variables without updating the workflow.
+
+The workflow selects `dev.json` and `dev.tfvars.json` with its checked-in
+`TF_ENVIRONMENT: dev`. Production files are unconfigured future templates: replace their
 placeholders and configure a distinct state key and resource names before
 changing the selector through a reviewed main-branch workflow update. Production
-cannot reuse dev's backend state or resource group. Existing dev backend identity
+cannot reuse dev's backend state; Terraform validates that it cannot reuse the
+dev subscription/resource group pair. Existing dev backend identity
 and resource addresses are unchanged. The global platform queue/label continues
 to serialize all execution; no new concurrency, deployment environment or
 automatic production rollout is introduced.
 
 The authorized immutable PR checkout supplies the selected configuration, which
-is parsed and validated before backend initialization. The workflow exports only
-an explicit field allowlist to Azure/Terraform and rejects unsupported fields,
-invalid JSON, placeholders, missing inputs and multiline values. All values and
-the selected environment/configuration path are bound to the saved-plan manifest.
+is parsed before backend initialization. Only runner/backend settings are exported
+through an explicit environment-variable allowlist. The variable file must be a
+regular JSON object with valid Terraform variable names and no unresolved
+`REPLACE_WITH_` placeholders, including inside nested objects/arrays.
+`subscription_id` and `environment` are runner-owned and cannot be overridden
+in that file. Resource inputs are not exported as `TF_VAR_*`: plan receives the
+selected file through `-var-file`, and Terraform validates its resource inputs
+during planning. A missing or invalid variable file fails explicitly.
+The manifest binds the file path and SHA-256 of its exact bytes, along with the
+runner settings and selected environment. Apply uses only the saved binary plan;
+it rejects changed input files and never replans.
 Repository-settings variables are unused by this workflow; legacy entries may be
 removed separately after the updated workflow reaches main. Keep secrets out of
-the configuration: Azure authentication uses OIDC, so no client secret is needed.
+both JSON files: Azure authentication uses OIDC, so no client secret is needed.
+The generic loader does not infer whether arbitrary Terraform inputs are secrets;
+review variable files accordingly. Runtime application secrets remain outside
+checked-in configuration.
+
+### Migrating the default-branch workflow
+
+This support change intentionally leaves the legacy resource fields in `dev.json`
+and `prod.json`, matching the new variable files. The old main-branch workflow
+still needs those fields to plan/apply the support PR before it can merge.
+The new loader accepts these matching duplicates generically; it does not use
+them to supply Terraform inputs.
+
+After this workflow reaches `main`, remove the duplicate resource fields from
+the runner JSON files in a follow-up configuration change. Retain only the six
+runner/backend fields in the table above. From then on, change resource settings
+only in `*.tfvars.json`. Add AKS resources/settings after the generic workflow has
+merged, not in this bootstrap change. Do not add module-specific validation back
+to the workflow or bypass the existing plan/apply requirements.
+The [AKS development guide](aks-dev.md) shows the next configuration PR,
+including legacy-field cleanup, Terraform module code and application deployment.
 
 See [Cosmos DB setup](cosmosdb.md) for firewall rules, free-tier quota/cost checks,
 the stockroom container contract and runtime-secret handling. The configuration
@@ -84,9 +114,9 @@ Terraform runs on GitHub-hosted Ubuntu with pinned actions and Terraform
 `1.17.2`; the existing AzureRM constraint is `5.15.0`. No local Terraform run is
 needed. Set `ARM_USE_OIDC=true`, `ARM_USE_CLI=false`, `ARM_USE_AZUREAD=true`
 (already supplied by the workflow). The selected JSON configuration supplies the
-Azure/backend inputs and Terraform `TF_VAR_*` environment values; other Terraform
-inputs must be committed in the reviewed configuration, not provided through an
-alternate manual apply.
+Azure/backend inputs. Only the subscription and selected environment are supplied
+as runner-owned Terraform environment values; resource inputs come from the
+selected `*.tfvars.json` file, not an alternate manual apply.
 
 Create the reserved repository label **`terraform-platform-lock`** before
 the first command. Do not casually edit it: labels are a cooperative lock, not
@@ -115,7 +145,7 @@ Apply accepts only the latest successful plan status from this workflow, verifie
 the successful originating run and exact artifact ID, and applies its binary
 plan with its matching provider lockfile (`init -lockfile=readonly`). An uploaded
 manifest binds the PR, immutable head, current main base, root, backend identity,
-deployment variables, Terraform version and run attempt. Artifact SHA-256
+variable-file path/content hash, Terraform version and run attempt. Artifact SHA-256
 validation is fatal; manifest hashes also protect the plan, lockfile and safe
 resource-change summary.
 

@@ -39,27 +39,34 @@ zero-cost guarantee; review Azure pricing and set subscription budgets/alerts.
 ## Checked-in environment configuration
 
 Non-secret deployment inputs live in
-`deployments/platform/environments/dev.json` and `prod.json`, rather than GitHub
-repository settings. Dev includes the existing Azure OIDC identifiers, backend,
-resource group, ACR and region, plus the requested `platform-engineering-dev` Cosmos
-account name and user-supplied public IP allowlist. The IP is committed with the
+`deployments/platform/environments/`, rather than GitHub repository settings.
+`dev.json` and `prod.json` select Azure OIDC identities and state backends.
+`dev.tfvars.json` and `prod.tfvars.json` supply resource group, ACR, region,
+Cosmos account name and public IP allowlist directly to Terraform.
+Dev uses the requested `platform-engineering-dev` Cosmos account.
+The user-supplied IP is committed with the
 user's explicit consent; it remains in Git history. Confirm the account name is
 globally available before applying.
 
 The main-branch workflow's `TF_ENVIRONMENT: dev` selects the dev configuration.
 Production uses account name `platform-engineering-prd` in a separate,
-otherwise unconfigured template; placeholders and
-an empty allowlist fail before backend initialization. It does not deploy a
+otherwise unconfigured template; the workflow rejects unresolved placeholders,
+and Terraform rejects an empty allowlist during planning. It does not deploy a
 second environment. To enable production later, fill in its own configuration and
 change the selector through a reviewed main-branch workflow update. Dev retains
 the existing `platform.tfstate`; production uses `prod/platform.tfstate` and
 different resource names. The workflow rejects production reusing dev's backend
-state or resource group. Production also needs its own OIDC permissions and an
+state; Terraform rejects sharing the dev subscription/resource group pair.
+Production also needs its own OIDC permissions and an
 eligible free-tier subscription: two free-tier accounts cannot share one
 subscription. No extra regions, networking or environments are provisioned now.
 
-Edit `cosmos_account_name` and the `cosmos_allowed_ip_ranges` JSON array through
-reviewed commits when needed. For multiple clients, supply multiple explicit
+Edit `cosmos_account_name` and the `cosmos_allowed_ip_ranges` JSON array in
+`dev.tfvars.json` through reviewed commits when needed. During the workflow
+bootstrap, matching legacy duplicates remain in `dev.json`; remove those
+duplicates after the generic workflow reaches main as described in
+[the migration instructions](terraform-comments.md#migrating-the-default-branch-workflow).
+For multiple clients, supply multiple explicit
 entries. Include
 the actual runtime host's public egress address when deploying the services.
 Future AKS-hosted pods require the cluster's actual outbound public IPs in this
@@ -84,11 +91,12 @@ updated with current `main` and request a fresh plan after updates. Do not bypas
 the workflow with a local/manual apply or silently relax existing
 apply-before-merge requirements.
 
-The environment, configuration path and all resolved inputs are bound to the
+The environment, runner configuration and selected variable-file path/content hash are bound to the
 saved-plan manifest along with the existing SHA/base/backend/run bindings.
 Changing any configuration requires a fresh plan. Repository-settings variables
 are not read by the new workflow and cannot override the checked-in values.
-Only the supported non-secret configuration fields are accepted. Do not put
+The workflow validates only runner settings and generic variable-file integrity;
+Terraform owns Cosmos input types and firewall validation. Do not put
 account keys or other secrets in these JSON files, tfvars or outputs.
 
 ## Application contract

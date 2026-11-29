@@ -289,18 +289,43 @@ jobs:
                 subscription_id: ['ARM_SUBSCRIPTION_ID', 'TF_VAR_subscription_id'],
                 backend_storage_account: ['TF_STATE_STORAGE_ACCOUNT'],
                 backend_container: ['TF_STATE_CONTAINER'],
-                backend_key: ['TF_STATE_KEY'],
-                resource_group_name: ['TF_VAR_resource_group_name'],
-                location: ['TF_VAR_location'],
-                acr_name: ['TF_VAR_acr_name'],
-                cosmos_account_name: ['TF_VAR_cosmos_account_name'],
-                cosmos_allowed_ip_ranges: ['TF_VAR_cosmos_allowed_ip_ranges']
+                backend_key: ['TF_STATE_KEY']
               };
-              if (!config || Array.isArray(config) || typeof config !== 'object' ||
-                  Object.keys(config).some(key => !Object.hasOwn(fields, key))) {
-                throw new Error('Deployment configuration must be an object containing only supported non-secret fields.');
+              const variableFile = `environments/${environment}.tfvars.json`;
+              const variableTarget = path.join(process.env.GITHUB_WORKSPACE,
+                'deployments/platform', variableFile);
+              if (!fs.existsSync(variableTarget) || !fs.lstatSync(variableTarget).isFile()) {
+                throw new Error(`Missing checked-in Terraform variable file: ${variableFile}.`);
               }
-              for (const field of Object.keys(fields).filter(key => key !== 'cosmos_allowed_ip_ranges')) {
+              const variableBytes = fs.readFileSync(variableTarget);
+              let variables;
+              try {
+                variables = JSON.parse(variableBytes.toString('utf8'));
+              } catch {
+                throw new Error(`Invalid JSON Terraform variable file: ${variableFile}.`);
+              }
+              if (!variables || Array.isArray(variables) || typeof variables !== 'object' ||
+                  Object.keys(variables).some(key => !/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(key) ||
+                    ['subscription_id', 'environment'].includes(key))) {
+                throw new Error('Terraform variables must be an object with valid names and cannot override runner-owned subscription_id or environment.');
+              }
+              function rejectPlaceholders(value) {
+                if (typeof value === 'string' && value.includes('REPLACE_WITH_')) {
+                  throw new Error(`Terraform variable file is not configured: ${variableFile}.`);
+                }
+                if (value && typeof value === 'object') {
+                  for (const child of Object.values(value)) rejectPlaceholders(child);
+                }
+              }
+              rejectPlaceholders(variables);
+              // Accept matching legacy resource fields only while the old main workflow is bootstrapped.
+              if (!config || Array.isArray(config) || typeof config !== 'object' ||
+                  Object.keys(config).some(key => !Object.hasOwn(fields, key) &&
+                    (!Object.hasOwn(variables, key) ||
+                     JSON.stringify(config[key]) !== JSON.stringify(variables[key])))) {
+                throw new Error('Deployment configuration must contain only supported non-secret runner fields or matching legacy Terraform variables.');
+              }
+              for (const field of Object.keys(fields)) {
                 if (typeof config[field] !== 'string' || !config[field].trim() ||
                     /[\r\n]/.test(config[field]) || config[field].includes('REPLACE_WITH_')) {
                   throw new Error(`${field} is not configured in ${configPath}.`);
@@ -311,26 +336,18 @@ jobs:
                   throw new Error(`${field} must be a UUID in ${configPath}.`);
                 }
               }
-              const allowedIps = config.cosmos_allowed_ip_ranges;
-              if (!Array.isArray(allowedIps) || allowedIps.length === 0 ||
-                  allowedIps.some(value => typeof value !== 'string' || !value.trim() || /[\r\n]/.test(value))) {
-                throw new Error('cosmos_allowed_ip_ranges must be a nonempty JSON array of public IPv4 addresses or CIDRs.');
-              }
               if (environment === 'prod') {
                 const dev = JSON.parse(fs.readFileSync(path.join(process.env.GITHUB_WORKSPACE,
                   'deployments/platform/environments/dev.json'), 'utf8'));
-                if ((config.backend_storage_account === dev.backend_storage_account &&
-                     config.backend_container === dev.backend_container && config.backend_key === dev.backend_key) ||
-                    (config.subscription_id === dev.subscription_id &&
-                     config.resource_group_name === dev.resource_group_name)) {
-                  throw new Error('Production must not reuse the dev backend state or resource group.');
+                if (config.backend_storage_account === dev.backend_storage_account &&
+                    config.backend_container === dev.backend_container && config.backend_key === dev.backend_key) {
+                  throw new Error('Production must not reuse the dev backend state.');
                 }
               }
               const deployment = {};
               for (const [field, names] of Object.entries(fields)) {
                 for (const name of names) {
-                  deployment[name] = field === 'cosmos_allowed_ip_ranges'
-                    ? JSON.stringify(config[field]) : config[field];
+                  deployment[name] = config[field];
                 }
               }
               const keys = [
@@ -346,6 +363,8 @@ jobs:
                 base_sha: process.env.BASE_SHA,
                 root: 'deployments/platform',
                 config_path: configPath,
+                variable_file: variableFile,
+                variable_file_sha256: crypto.createHash('sha256').update(variableBytes).digest('hex'),
                 configuration: {
                   ...Object.fromEntries(keys.map(key => [key, process.env[key]])),
                   ...deployment
@@ -395,6 +414,8 @@ jobs:
               for (const [name, value] of Object.entries(deployment)) {
                 core.exportVariable(name, value);
               }
+              core.exportVariable('TF_VARS_FILE', variableFile);
+              core.exportVariable('TF_VAR_environment', environment);
             } catch (error) {
               core.setOutput('error', error.message);
               throw error;
@@ -466,6 +487,7 @@ jobs:
         if: steps.request.outputs.command == 'plan'
         run: |
           terraform plan -input=false -lock-timeout=5m \
+            -var-file="$TF_VARS_FILE" \
             -out="$RUNNER_TEMP/terraform.tfplan"
 
       - name: Extract only non-sensitive resource changes from the saved plan
