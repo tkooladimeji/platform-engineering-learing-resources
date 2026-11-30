@@ -40,15 +40,16 @@ module "aks_delivery" {
 
   source = "../../modules/aks-delivery"
 
-  configuration        = each.value
-  resource_group_name  = azurerm_resource_group.this.name
-  location             = var.aks.location
-  virtual_network_name = module.aks["cluster"].virtual_network_name
-  public_ip_id         = azurerm_public_ip.delivery[each.key].id
-  cluster_id           = module.aks["cluster"].id
-  acr_id               = module.acr.id
-  application_repo     = "tkooladimeji/platform-engineering-learning"
-  namespace            = "stockroom"
+  configuration                   = each.value
+  resource_group_name             = azurerm_resource_group.this.name
+  location                        = var.aks.location
+  virtual_network_name            = module.aks["cluster"].virtual_network_name
+  public_ip_id                    = azurerm_public_ip.delivery[each.key].id
+  cluster_id                      = module.aks["cluster"].id
+  acr_id                          = module.acr.id
+  application_repo                = "tkooladimeji/platform-engineering-learning"
+  application_oidc_subject_prefix = each.value.application_oidc_subject_prefix
+  namespace                       = "stockroom"
 }
 
 module "cosmosdb" {
