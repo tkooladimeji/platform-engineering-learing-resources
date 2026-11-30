@@ -68,10 +68,11 @@ variable "aks" {
 variable "aks_delivery" {
   description = "Optional dedicated private-application deployment runner; supply real non-secret SSH bootstrap inputs."
   type = object({
-    name                  = string
-    vm_size               = string
-    ssh_public_key        = string
-    ssh_allowed_ip_ranges = set(string)
+    name                            = string
+    vm_size                         = string
+    ssh_public_key                  = string
+    ssh_allowed_ip_ranges           = set(string)
+    application_oidc_subject_prefix = string
   })
   default = null
 

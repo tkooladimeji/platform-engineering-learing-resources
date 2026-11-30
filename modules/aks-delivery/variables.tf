@@ -82,6 +82,27 @@ variable "application_repo" {
   description = "Private application repository in owner/name form."
 }
 
+variable "application_oidc_subject_prefix" {
+  type        = string
+  nullable    = false
+  description = "Verified GitHub immutable subject prefix: repo:OWNER@OWNER_ID/REPO@REPO_ID, without a ref suffix."
+
+  validation {
+    condition = try(
+      join("/", [
+        regex("^repo:([A-Za-z0-9][A-Za-z0-9-]*)@([1-9][0-9]*)/([A-Za-z0-9_.-]+)@([1-9][0-9]*)$", var.application_oidc_subject_prefix)[0],
+        regex("^repo:([A-Za-z0-9][A-Za-z0-9-]*)@([1-9][0-9]*)/([A-Za-z0-9_.-]+)@([1-9][0-9]*)$", var.application_oidc_subject_prefix)[2],
+      ]) == var.application_repo,
+      false
+    )
+    error_message = "Supply the application's verified immutable OIDC prefix with matching owner/repository names and positive owner/repository IDs, without a ref or environment suffix."
+  }
+}
+
+locals {
+  application_main_subject = "${var.application_oidc_subject_prefix}:ref:refs/heads/main"
+}
+
 variable "namespace" {
   type        = string
   description = "Pre-created application namespace; Terraform does not create Kubernetes resources."

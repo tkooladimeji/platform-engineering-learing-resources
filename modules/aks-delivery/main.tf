@@ -100,7 +100,7 @@ resource "azurerm_federated_identity_credential" "main" {
   user_assigned_identity_id = each.value.id
   issuer                    = "https://token.actions.githubusercontent.com"
   audience                  = ["api://AzureADTokenExchange"]
-  subject                   = "repo:${var.application_repo}:ref:refs/heads/main"
+  subject                   = local.application_main_subject
 }
 
 resource "azurerm_role_assignment" "build_acr_push" {

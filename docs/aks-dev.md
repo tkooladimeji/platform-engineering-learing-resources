@@ -822,7 +822,20 @@ Do not copy historical main.tf excerpts over the new delivery module.
 
 Both federations have issuer `https://token.actions.githubusercontent.com`,
 audience `api://AzureADTokenExchange` and exact subject
-`repo:tkooladimeji/platform-engineering-learning:ref:refs/heads/main`.
+`repo:tkooladimeji@117646304/platform-engineering-learning@1473236534:ref:refs/heads/main`.
+This repository uses GitHub's immutable OIDC subjects, including the numeric
+owner and repository IDs. The legacy name-only subject does not match its tokens
+and causes Azure login error `AADSTS700213`. The non-secret
+`aks_delivery.application_oidc_subject_prefix` input records the verified prefix;
+the reusable module validates its names/positive ID syntax and appends only
+`:ref:refs/heads/main` for both identities. Verify the actual IDs/prefix with
+`gh api repos/tkooladimeji/platform-engineering-learning/actions/oidc/customization/sub`
+before changing it; syntax validation cannot establish ownership of numeric IDs.
+Do not disable immutable subjects or broaden Azure trust to fix a mismatch.
+Apply this correction through the existing resources PR-comment workflow:
+expect only the two existing federated credentials' subjects to update in place.
+Identities/client IDs, role scopes, issuer and audience stay unchanged; review
+the actual plan and investigate any unrelated changes before authorizing apply.
 PR refs, other branches and the public resources repository do not match.
 The VM has **no managed identity**; arbitrary processes cannot get these Azure
 privileges from IMDS. Trusted Actions jobs log in using OIDC, not a Terraform

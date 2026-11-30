@@ -5,6 +5,55 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 
+test('immutable OIDC prefix produces the exact main subject and rejects missing IDs or mismatched repositories', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'aks-oidc-'));
+  try {
+    fs.copyFileSync(path.join(__dirname, '../modules/aks-delivery/variables.tf'),
+      path.join(directory, 'variables.tf'));
+    const config = JSON.parse(fs.readFileSync(
+      path.join(__dirname, '../deployments/platform/environments/dev.tfvars.json'), 'utf8'));
+    const prefix = config.aks_delivery.application_oidc_subject_prefix;
+    for (const { value, repo = 'tkooladimeji/platform-engineering-learning', valid = false } of [
+      { value: prefix, valid: true },
+      { value: 'repo:another-owner@123/another-repo@456', repo: 'another-owner/another-repo', valid: true },
+      ...['', 'REPLACE_WITH_PREFIX',
+        'repo:tkooladimeji/platform-engineering-learning',
+        'repo:tkooladimeji@117646304/platform-engineering-learning',
+        'repo:tkooladimeji/platform-engineering-learning@1473236534',
+        'repo:tkooladimeji@0/platform-engineering-learning@1473236534',
+        'repo:tkooladimeji@117646304/platform-engineering-learning@-1',
+        'repo:another-owner@117646304/platform-engineering-learning@1473236534',
+        'repo:tkooladimeji@117646304/another-repo@1473236534',
+        `${prefix}:ref:refs/heads/main`, `${prefix}:environment:dev`, `${prefix}*`
+      ].map(value => ({ value }))
+    ]) {
+      const result = spawnSync('terraform', [
+        `-chdir=${directory}`, 'console', '-no-color',
+        `-var=configuration=${JSON.stringify(config.aks_delivery)}`,
+        `-var=application_repo=${repo}`,
+        `-var=application_oidc_subject_prefix=${value}`,
+        ...['resource_group_name', 'location', 'virtual_network_name', 'public_ip_id',
+          'cluster_id', 'acr_id', 'namespace'].map(name => `-var=${name}=offline`)
+      ], {
+        input: 'local.application_main_subject\n', encoding: 'utf8',
+        env: { ...process.env, TF_DATA_DIR: path.join(directory, '.terraform'), TF_INPUT: 'false' }
+      });
+      assert.ifError(result.error);
+      if (valid) {
+        assert.equal(result.status, 0, result.stderr);
+        assert.equal(result.stderr.trim(), '');
+        assert.equal(JSON.parse(result.stdout), repo === 'another-owner/another-repo'
+          ? 'repo:another-owner@123/another-repo@456:ref:refs/heads/main'
+          : 'repo:tkooladimeji@117646304/platform-engineering-learning@1473236534:ref:refs/heads/main');
+      } else {
+        assert.match(result.stderr, /verified immutable OIDC prefix/);
+      }
+    }
+  } finally {
+    fs.rmSync(directory, { recursive: true });
+  }
+});
+
 test('runner bootstrap requires a public SSH key and individual public administrator addresses', () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'aks-delivery-'));
   try {
@@ -30,8 +79,10 @@ test('runner bootstrap requires a public SSH key and individual public administr
       const result = spawnSync('terraform', [
         `-chdir=${directory}`, 'console', '-no-color',
         `-var=configuration=${JSON.stringify({ ...configuration, ...override })}`,
+        '-var=application_repo=offline/repository',
+        '-var=application_oidc_subject_prefix=repo:offline@1/repository@2',
         ...['resource_group_name', 'location', 'virtual_network_name', 'public_ip_id',
-          'cluster_id', 'acr_id', 'application_repo', 'namespace'].map(name => `-var=${name}=offline`)
+          'cluster_id', 'acr_id', 'namespace'].map(name => `-var=${name}=offline`)
       ], {
         input: 'true\n', encoding: 'utf8',
         env: { ...process.env, TF_DATA_DIR: path.join(directory, '.terraform'), TF_INPUT: 'false' }
@@ -56,7 +107,8 @@ test('delivery isolates OIDC scopes and keeps its independent static egress in t
   const delivery = read('modules/aks-delivery/main.tf');
   const platform = read('deployments/platform/main.tf');
   const aks = read('modules/aks/main.tf');
-  assert.match(delivery, /subject\s+= "repo:\$\{var.application_repo\}:ref:refs\/heads\/main"/);
+  assert.match(delivery, /for_each = azurerm_user_assigned_identity.actions/);
+  assert.match(delivery, /subject\s+= local.application_main_subject/);
   assert.match(delivery, /role_definition_name\s+= "AcrPush"[\s\S]*?actions\["build"\]/);
   assert.match(delivery, /scope\s+= "\$\{var.cluster_id\}\/namespaces\/\$\{var.namespace\}"[\s\S]*?"Azure Kubernetes Service RBAC Writer"/);
   assert.match(delivery, /"Azure Kubernetes Service Cluster User Role"[\s\S]*?actions\["deploy"\]/);
