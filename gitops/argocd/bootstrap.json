@@ -1,0 +1,6 @@
+{
+  "repoURL": "ssh://git@github.com/tkooladimeji/platform-engineering-learning.git",
+  "revision": "REPLACE_WITH_REVIEWED_40_CHARACTER_COMMIT_SHA",
+  "path": "gitops/dev",
+  "services": ["catalog", "inventory", "gateway", "frontend"]
+}

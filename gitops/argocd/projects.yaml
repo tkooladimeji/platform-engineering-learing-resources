@@ -1,0 +1,39 @@
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: default
+  namespace: argocd
+spec:
+  sourceRepos: []
+  sourceNamespaces: []
+  destinations: []
+  clusterResourceWhitelist: []
+  clusterResourceBlacklist:
+    - group: "*"
+      kind: "*"
+  namespaceResourceBlacklist:
+    - group: "*"
+      kind: "*"
+---
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: stockroom
+  namespace: argocd
+spec:
+  description: Stockroom dev workloads only; platform and credentials remain operator-owned.
+  sourceRepos:
+    - ssh://git@github.com/tkooladimeji/platform-engineering-learning.git
+  sourceNamespaces: []
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: stockroom
+  clusterResourceWhitelist: []
+  clusterResourceBlacklist:
+    - group: "*"
+      kind: "*"
+  namespaceResourceWhitelist:
+    - group: apps
+      kind: Deployment
+    - group: ""
+      kind: Service

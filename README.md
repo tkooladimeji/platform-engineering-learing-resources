@@ -35,6 +35,16 @@ registration. Required SSH public-key/administrator-IP placeholders deliberately
 block planning until filled. Nothing is operational until the user applies the
 reviewed infrastructure, bootstraps/registers the runner and configures the app.
 
+## Argo CD GitOps platform
+
+The [Argo CD README](gitops/argocd/README.md) explains the pinned, private dev
+installation, restricted Stockroom project and manual bootstrap pointer. These
+resources are deliberately separate from Azure Terraform and its state/workflows.
+The application repository will own its four Applications, charts, environment
+values and approved image versions. Application onboarding and the explicit Helm
+pipeline ownership handoff are still pending; nothing here installs Argo CD,
+syncs workloads or disables the existing delivery pipeline automatically.
+
 ## Security
 
 Do not commit credentials, secrets, Terraform state files, or sensitive variable
