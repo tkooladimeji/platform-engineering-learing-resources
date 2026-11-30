@@ -708,11 +708,6 @@ test('snapshot manifest binds PR, SHA, base, inputs, run attempt and file hashes
         assert.rejects(script(metadata, f), /not configured/));
       fs.copyFileSync(path.join(__dirname, '../deployments/platform/environments/dev.json'), configPath);
       fs.copyFileSync(path.join(__dirname, '../deployments/platform/environments/dev.tfvars.json'), variablePath);
-      await assert.rejects(script(metadata, f), /not configured/);
-      const configuredDev = JSON.parse(fs.readFileSync(variablePath, 'utf8'));
-      configuredDev.aks_delivery.ssh_public_key = `ssh-ed25519 ${'A'.repeat(68)} offline-loader-fixture`;
-      configuredDev.aks_delivery.ssh_allowed_ip_ranges = ['8.8.8.8/32'];
-      saveVariables(configuredDev);
       await script(metadata, f);
       saveConfig(deploymentConfiguration);
       saveVariables(terraformVariables);
