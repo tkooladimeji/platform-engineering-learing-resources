@@ -49,3 +49,22 @@ output "aks_clusters" {
     }
   }
 }
+
+output "aks_delivery" {
+  description = "Non-secret application Actions configuration and runner bootstrap identifiers."
+  value = {
+    for key, delivery in module.aks_delivery : key => {
+      build_client_id          = delivery.build_client_id
+      deploy_client_id         = delivery.deploy_client_id
+      runner_vm_name           = delivery.runner_vm_name
+      runner_public_ip_address = azurerm_public_ip.delivery[key].ip_address
+      runner_admin_username    = "runneradmin"
+      runner_labels            = ["self-hosted", "linux", "x64", "aks-dev"]
+      application_repo         = "tkooladimeji/platform-engineering-learning"
+      resource_group_name      = azurerm_resource_group.this.name
+      cluster_name             = module.aks["cluster"].name
+      acr_name                 = module.acr.name
+      namespace                = "stockroom"
+    }
+  }
+}

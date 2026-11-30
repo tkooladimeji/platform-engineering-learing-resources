@@ -45,3 +45,17 @@ variable "acr_id" {
   description = "Existing shared ACR resource ID."
   type        = string
 }
+
+variable "delivery_api_ip_ranges" {
+  description = "Additional static public IPv4 /32 addresses of dedicated deployment runners."
+  type        = set(string)
+  default     = []
+
+  validation {
+    condition = alltrue([
+      for cidr in var.delivery_api_ip_ranges :
+      can(cidrnetmask(cidr)) && can(regex("/32$", cidr)) && cidr != "0.0.0.0/32"
+    ])
+    error_message = "Deployment runner API access must use explicit IPv4 /32 addresses."
+  }
+}

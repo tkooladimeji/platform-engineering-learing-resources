@@ -74,6 +74,7 @@ resource "azurerm_kubernetes_cluster" "this" {
   api_server_access_profile {
     authorized_ip_ranges = setunion(
       var.configuration.api_allowed_ip_ranges,
+      var.delivery_api_ip_ranges,
       toset(["${azurerm_public_ip.egress.ip_address}/32"])
     )
   }

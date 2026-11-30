@@ -26,10 +26,14 @@ there are no required repository-settings variables.
 Future modules add Terraform variables and entries in the variable file, not
 module-specific workflow code. See the workflow documentation for the temporary
 legacy-field migration needed while this support change reaches `main`.
-For the next infrastructure change, follow the complete
-[AKS development setup guide](docs/aks-dev.md), including Terraform code,
-application Helm overlays and deployment commands. The guide does not mean
-AKS has been provisioned.
+Follow the [AKS development setup guide](docs/aks-dev.md) for the existing AKS
+configuration and GitHub Actions delivery. Application images build on hosted
+AMD64 runners; deployment uses a dedicated Azure VM registered only to the private
+application repository. Terraform provisions its static API-allowlisted egress
+and two narrowly scoped main-ref OIDC identities, not Kubernetes secrets or runner
+registration. Required SSH public-key/administrator-IP placeholders deliberately
+block planning until filled. Nothing is operational until the user applies the
+reviewed infrastructure, bootstraps/registers the runner and configures the app.
 
 ## Security
 

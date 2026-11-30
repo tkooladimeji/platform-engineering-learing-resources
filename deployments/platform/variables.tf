@@ -64,3 +64,19 @@ variable "aks" {
   })
   default = null
 }
+
+variable "aks_delivery" {
+  description = "Optional dedicated private-application deployment runner; supply real non-secret SSH bootstrap inputs."
+  type = object({
+    name                  = string
+    vm_size               = string
+    ssh_public_key        = string
+    ssh_allowed_ip_ranges = set(string)
+  })
+  default = null
+
+  validation {
+    condition     = var.aks_delivery == null ? true : var.environment == "dev" && var.aks != null
+    error_message = "AKS delivery requires the dev AKS cluster; production needs a separate delivery design."
+  }
+}
