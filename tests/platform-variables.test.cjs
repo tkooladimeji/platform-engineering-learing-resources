@@ -29,7 +29,8 @@ test('Terraform rejects production sharing the dev resource group in the same su
         '-var-file=environments/dev.tfvars.json',
         `-var=environment=${environment}`,
         `-var=subscription_id=${subscription}`,
-        `-var=resource_group_name=${group}`
+        `-var=resource_group_name=${group}`,
+        '-var=aks_delivery=null'
       ], {
         input: 'true\n', encoding: 'utf8',
         env: { ...process.env, TF_DATA_DIR: path.join(directory, '.terraform'), TF_INPUT: 'false' }

@@ -1,8 +1,11 @@
 # AKS development setup: Terraform, ACR and Helm
 
-This is a file-by-file guide, not an already-created cluster. The workflow-support
-PR introduces generic Terraform input loading; it does not create AKS or change
-application code. Follow this guide after that support PR is merged.
+AKS and generic workflow support are already represented on `main`; that does not
+prove Azure provisioning succeeded. Sections 2-5 retain the original scaffold
+walkthrough for reference: do not overwrite current files with those excerpts.
+If you stopped at step 5, continue with offline review in step 6, then the
+GitHub Actions delivery setup in step 9. Local Docker builds are no longer the
+delivery path. Application chart changes live in the application PR.
 
 Infrastructure repository: `tkooladimeji/platform-engineering-learing-resources`.
 Application repository: `tkooladimeji/platform-engineering-learning`, checked out
@@ -13,7 +16,7 @@ is intentional.
 
 | Tool | Owns |
 | --- | --- |
-| Terraform | AKS, its network, managed identities, Azure roles and Cosmos firewall |
+| Terraform | AKS, runner VM/network, OIDC identities, Azure roles and Cosmos firewall |
 | Helm | Catalog, inventory, gateway and frontend Deployments/Services |
 | Runtime secret setup | Cosmos account key, outside Git and Terraform inputs |
 | Azure Cosmos DB | Persistent application data, outside Kubernetes |
@@ -762,39 +765,240 @@ uppercase-normalized within the single constant `catalog` partition. Inventory
 document IDs equal their UUID product IDs. Do not use `/id` partitioning for
 products, and do not deploy the local Cosmos emulator or its PVC to AKS.
 
-## 9. Build and push images
+## 9. Set up GitHub Actions build and deployment
 
-Commit the application changes first so the tag identifies the source built.
-Use a Bash terminal from the application worktree root:
+The private application repository owns the build/deploy workflow. Hosted Linux
+AMD64 jobs build `stockroom-catalog`, `stockroom-inventory`, `stockroom-gateway`
+and `stockroom-frontend` with repository-root context and push to the existing
+`platformengineeringlearningacr.azurecr.io`. A trusted current-main deployment
+job uses `runs-on: [self-hosted, linux, x64, aks-dev]` and Helm 3. The deployment
+VM needs **no Docker daemon**. AKS continues pulling with kubelet `AcrPull`.
+Use the application's workflow and immutable image references, not local builds.
+
+### 9a. Supply bootstrap inputs and review the resources PR
+
+In `deployments/platform/environments/dev.tfvars.json`, fill only the new
+`aks_delivery.ssh_public_key` and `aks_delivery.ssh_allowed_ip_ranges` inputs.
+Use the contents of an existing RSA 2048+ bit or Ed25519 **public** `.pub` key
+and your actual current public IPv4 `/32` addresses. Never use the private key,
+example IPs, `0.0.0.0/0`, or a placeholder. Existing AKS administrator and Cosmos
+allowlists remain unchanged. The generic loader intentionally rejects the
+checked-in `REPLACE_WITH_` values before Azure authentication/plan execution.
+
+The runner is `platform-engineering-actions-dev`, a `Standard_B2s` Ubuntu 24.04
+x64 VM with a 64 GiB Standard SSD in Central US. It uses a separate
+`10.42.1.0/24` subnet in the existing `10.42.0.0/16` AKS VNet (nodes remain in
+`10.42.0.0/24`). Check overlap before changing these ranges. Its NIC-attached
+Standard static public IPv4 supplies explicit outbound connectivity; Terraform
+adds exactly that `/32` to the AKS API allowlist alongside existing administrator
+IPs and AKS egress. It does not modify the AKS-managed load balancer or add runner
+egress to Cosmos. NSG inbound access permits SSH only from your supplied `/32`
+addresses and denies all other inbound traffic, including default VNet access.
+Outbound connections use the Azure NSG defaults for HTTPS downloads, GitHub,
+Azure APIs, and the AKS API. GitHub connects via runner-initiated outbound traffic;
+there is no inbound GitHub webhook port.
+
+This adds VM compute, managed-disk and Standard public-IP charges plus outbound
+bandwidth; it is not covered by AKS Free/Cosmos free tier. B2s is burstable: a
+single non-Docker deployment job is the intended load. Review regional SKU
+availability, quota and pricing before applying. No NAT Gateway, Bastion or new
+load balancer is required. Deallocating the runner stops jobs/compute charges,
+not retained disk/public-IP charges.
+
+Use step 6's offline checks and the **existing resources PR-comment plan/apply**
+path after providing these inputs. No automatic merge/apply is requested.
+The plan should add the runner subnet/NSG/NIC/VM/static IP, two identities,
+their main-ref federations and three role assignments, plus an in-place AKS API
+allowlist update. It must not replace existing AKS, ACR, Cosmos or shared RG.
+Do not copy historical main.tf excerpts over the new delivery module.
+
+### 9b. Identities and non-secret cross-repository contract
+
+| Identity | Azure role | Scope |
+| --- | --- | --- |
+| Build | `AcrPush` | Existing ACR only |
+| Deploy | `Azure Kubernetes Service Cluster User Role` | Existing AKS only |
+| Deploy | `Azure Kubernetes Service RBAC Writer` | AKS `/namespaces/stockroom` only |
+
+Both federations have issuer `https://token.actions.githubusercontent.com`,
+audience `api://AzureADTokenExchange` and exact subject
+`repo:tkooladimeji/platform-engineering-learning:ref:refs/heads/main`.
+PR refs, other branches and the public resources repository do not match.
+The VM has **no managed identity**; arbitrary processes cannot get these Azure
+privileges from IMDS. Trusted Actions jobs log in using OIDC, not a Terraform
+identity, Azure credential secret or VM identity.
+
+**Same-main-ref trust is not job-level identity isolation.** Any suitably
+permissioned workflow on application `main` can request either identity.
+Review/protect changes to application workflows/main and use job-level
+`id-token: write` only where required. Do not depend on paid GitHub environment
+approval gates or organization runner groups for this private/free-plan setup.
+Namespace Writer can read/write namespace secrets and run pods; it is not a
+secret-blind role. Do not broaden it to Cluster Admin. Pre-create the namespace
+and runtime Secret as the administrator in steps 10-11.
+
+After the authorized apply, obtain only these non-secret fields from the
+Terraform workflow's outputs (or the following read-only identity/IP queries):
 
 ```bash
-export ACR_NAME="platformengineeringlearningacr"
-export ACR_LOGIN_SERVER="$ACR_NAME.azurecr.io"
-export IMAGE_TAG="$(git rev-parse --short=12 HEAD)"
-
-az acr login --name "$ACR_NAME"
-
-for service in catalog inventory gateway; do
-  docker buildx build \
-    --platform linux/amd64 \
-    --file "services/$service/Dockerfile" \
-    --tag "$ACR_LOGIN_SERVER/stockroom-$service:$IMAGE_TAG" \
-    --push \
-    .
-done
-
-docker buildx build \
-  --platform linux/amd64 \
-  --file frontend/Dockerfile \
-  --tag "$ACR_LOGIN_SERVER/stockroom-frontend:$IMAGE_TAG" \
-  --push \
-  .
+az identity show -g rg-platform-engineering \
+  -n platform-engineering-actions-dev-build --query clientId -o tsv
+az identity show -g rg-platform-engineering \
+  -n platform-engineering-actions-dev-deploy --query clientId -o tsv
+az network public-ip show -g rg-platform-engineering \
+  -n platform-engineering-actions-dev-egress --query ipAddress -o tsv
 ```
 
-The Dockerfiles require repository-root build context. D4s_v5 uses AMD64;
-explicit architecture avoids Apple Silicon image mismatches. Never overwrite
-an already-deployed tag with different image contents. AKS pulls with its
-kubelet identity, not an ACR password in Helm.
+Terraform output `aks_delivery.dev` contains `build_client_id`,
+`deploy_client_id`, `runner_vm_name`, `runner_public_ip_address`,
+`runner_admin_username`, `runner_labels`, `application_repo`,
+`resource_group_name`, `cluster_name`, `acr_name`, and `namespace`.
+It contains no tokens, keys or kubeconfig.
+
+In the application PR's `.github/deploy/aks-dev.json`, retain:
+
+```json
+{
+  "tenantId": "f4322251-5033-4ece-bf2a-4ffd384584da",
+  "subscriptionId": "8f58b4ac-8139-46bd-bc70-11316d609d8b",
+  "resourceGroup": "rg-platform-engineering",
+  "acrName": "platformengineeringlearningacr",
+  "clusterName": "platform-engineering-aks-dev",
+  "namespace": "stockroom",
+  "buildClientId": "REPLACE_WITH_APPLIED_BUILD_CLIENT_ID",
+  "deployClientId": "REPLACE_WITH_APPLIED_DEPLOY_CLIENT_ID"
+}
+```
+
+Replace the last two placeholders with the applied output UUIDs, commit and
+review that change. IDs are not secrets. Do not invent them or reuse the broad
+Terraform runner client ID. Allow time for Azure role/federation propagation.
+
+### 9c. Install deployment tools once on the dedicated VM
+
+After apply, connect as `runneradmin` using your private key kept **locally**:
+
+```bash
+ssh runneradmin@RUNNER_PUBLIC_IP_FROM_OUTPUT
+```
+
+Verify the VM SSH host fingerprint through your trusted Azure administrator
+channel before accepting it. Do not disable host-key checking. From the resources
+worktree on your laptop, copy the reviewed installer to the VM:
+
+```bash
+scp scripts/bootstrap-aks-runner.sh runneradmin@RUNNER_PUBLIC_IP_FROM_OUTPUT:bootstrap-aks-runner.sh
+```
+
+Before installation, use your administrator's Azure CLI to check the cluster
+version:
+
+```bash
+az aks show -g rg-platform-engineering -n platform-engineering-aks-dev \
+  --query currentKubernetesVersion -o tsv
+```
+
+Choose an exact published `KUBECTL_VERSION` within one minor of that server.
+Choose an exact Azure CLI package version from
+<https://packages.microsoft.com/repos/azure-cli/dists/noble/main/binary-amd64/Packages>.
+On the VM run (replace both version markers):
+
+```bash
+sudo env KUBECTL_VERSION=v1.MINOR.PATCH AZURE_CLI_VERSION=EXACT_PACKAGE_VERSION \
+  bash ./bootstrap-aks-runner.sh
+```
+
+The script fails on missing/malformed versions, incorrect OS/architecture,
+missing packages, failed downloads and checksum errors. It installs git, Bash
+runtime dependencies including Ubuntu's ICU/SSL libraries for `setup-node` and
+Node 22, Azure CLI from Microsoft's signed apt repository, checksum-verified
+kubectl, Helm **3.19.2** and kubelogin **0.2.22** from their publishers.
+Node 22 itself is installed by the application's pinned `setup-node` action.
+It does not register a runner, authenticate to Azure, deploy, or install Docker.
+Helm/kubelogin checksums are pinned in the reviewed script; kubectl verifies the
+selected release's publisher checksum. Revisit these pins for security updates;
+record installed versions and rerun with reviewed releases when necessary.
+Ubuntu platform-managed guest patching is enabled, but does not update these
+standalone binaries. Arrange maintenance/reboots outside deployments.
+
+### 9d. Register only to the private application repository
+
+On the application's GitHub **Settings > Actions > Runners > New self-hosted
+runner**, select Linux x64. Verify the repository is still private. Do not
+register to the public resources repository or an organization-wide runner.
+Create an unprivileged service user on the VM:
+
+```bash
+sudo useradd --create-home --shell /bin/bash actions
+sudo install -d -o actions -g actions -m 0750 /home/actions/actions-runner
+sudo -iu actions
+cd /home/actions/actions-runner
+```
+
+Download the exact runner release GitHub's setup screen recommends; verify its
+SHA-256 from that screen or the corresponding
+[official runner release](https://github.com/actions/runner/releases) **before**
+extracting. For example, if that screen offers 2.338.2:
+
+```bash
+curl --fail --show-error --location \
+  https://github.com/actions/runner/releases/download/v2.338.2/actions-runner-linux-x64-2.338.2.tar.gz \
+  -o actions-runner-linux-x64-2.338.2.tar.gz
+printf '%s  %s\n' \
+  baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40 \
+  actions-runner-linux-x64-2.338.2.tar.gz | sha256sum --check
+tar xzf actions-runner-linux-x64-2.338.2.tar.gz
+set +x
+./config.sh --url https://github.com/tkooladimeji/platform-engineering-learning \
+  --name platform-engineering-actions-dev --labels aks-dev --work _work
+```
+
+Paste the short-lived registration token into the **interactive token prompt**,
+not a command argument, shell variable, script, Terraform input/custom_data or
+log. Do not add a PAT. Keep runner auto-updates enabled; GitHub may reject an
+outdated runner. If registration requests missing OS dependencies, exit to
+`runneradmin`, run the verified runner's `bin/installdependencies.sh` with sudo,
+then return to `actions` and register.
+
+Exit back to `runneradmin` and install/start the service **as actions** (the
+root shell can enter the restricted service-user directory):
+
+```bash
+exit
+sudo bash -c 'cd /home/actions/actions-runner && ./svc.sh install actions && ./svc.sh start && ./svc.sh status'
+```
+
+The `actions` account must have no sudo privileges, Docker-group membership or
+administrator Azure login. Check GitHub shows it online with labels
+`self-hosted`, `linux`, `x64`, `aks-dev`. Default labels are assigned by the runner;
+`aks-dev` is the added custom label. Permit outbound GitHub Actions endpoints
+and downloads; see [runner network requirements](https://docs.github.com/en/actions/reference/runners/self-hosted-runners#communication-requirements).
+Do not expose new inbound ports to fix runner connectivity.
+The runner creates local registration credentials on its own disk; preserve
+service-user-only access and do not copy these files to Git, Terraform or logs.
+
+Persistent self-hosted runners retain files between jobs. Keep untrusted PR
+checks on hosted runners, never run `pull_request` or `pull_request_target` code
+on this runner, and deploy only trusted current application main. Private
+visibility alone is not isolation: restrict collaborators/workflow changes,
+clean per-job kubeconfig/Azure login files, and rebuild the VM if compromised.
+
+### 9e. Enable application delivery after bootstrap
+
+Use your Entra administrator from an existing AKS-authorized `/32` for steps
+10-11 to create `stockroom` and `stockroom-cosmos`/`account-key`. Do not obtain a
+Cosmos key on the runner or put it in GitHub secrets/Helm command arguments.
+The deploy identity cannot create namespaces/cluster-scoped resources.
+Review the application PR, configure its two client IDs, then follow its
+current-main-only workflow after the user chooses to merge. Verify all four
+image pushes and ordered Helm readiness in Actions. No local Docker build or
+manual Helm deployment is needed for the normal path.
+
+Until real SSH inputs are supplied, the resources PR has a reviewed authorized
+plan/apply, the VM is installed/registered, the application client IDs are filled,
+and namespace/Secret bootstrap is verified, **the runner/pipeline is not
+operational**. Never post command comments, apply, register, deploy or merge
+automatically to bypass this boundary.
 
 ## 10. Connect with your Entra identity
 
@@ -867,7 +1071,12 @@ Keep shell tracing off. Never print the Secret YAML, place the key in tfvars,
 retrieve it into Terraform outputs or commit it. Kubernetes Secret values are
 base64-encoded, not made safe by encoding; restrict Secret-reading permissions.
 
-## 12. Lint, validate and deploy Helm releases
+## 12. Manual Helm diagnostics/recovery (not normal delivery)
+
+GitHub Actions owns normal build/deployment after step 9. The commands below
+are an explicit operator recovery/reference path, not another setup requirement.
+If you deliberately use it, select the exact image reference from the successful
+Actions build as `IMAGE_TAG`; do not rebuild or silently switch to `latest`.
 
 From the application worktree root, with `IMAGE_TAG`, `KUBECONFIG` and
 `AKS_CONTEXT` still set, run this complete ordered deployment:
@@ -1002,6 +1211,14 @@ Removing the cluster permanently requires a reviewed Terraform configuration
 change through the same plan/apply workflow, not deletion of the shared resource
 group. Removing the AKS module also removes its outbound IP from the Terraform-
 managed Cosmos allowlist.
+
+The deployment runner is separate from AKS and keeps costing money when AKS is
+stopped. After stopping its runner service and ensuring no jobs are active,
+an administrator can deallocate `platform-engineering-actions-dev` to stop
+runner compute billing; the managed disk and static public IP remain billed.
+Start it again and check the service/GitHub runner is online before delivery.
+Permanent removal belongs in a reviewed Terraform PR, preserving shared AKS,
+ACR and Cosmos resources.
 
 ## 15. Production is a separate design
 
