@@ -8,6 +8,23 @@ const { execFileSync, spawnSync } = require('node:child_process');
 const root = path.join(__dirname, '..');
 const repoURL = 'ssh://git@github.com/tkooladimeji/platform-engineering-learning.git';
 const services = ['catalog', 'inventory', 'gateway', 'frontend'];
+const valueFiles = service => [
+  ...(service === 'frontend'
+    ? ['../values/frontend.yaml', '../values/aks/frontend.yaml']
+    : ['../values/backend.yaml', `../values/${service}.yaml`,
+      '../values/aks/backend.yaml']),
+  ...(['catalog', 'inventory'].includes(service) ? ['../values/aks/cosmos.yaml'] : []),
+  `../values/aks/images/${service}.yaml`
+];
+const automaticPolicy = {
+  automated: { enabled: true, prune: false, selfHeal: true },
+  syncOptions: ['FailOnSharedResource=true']
+};
+const automaticApps = apps => structuredClone(apps).map(app => {
+  app.spec.source.targetRevision = 'gitops-dev';
+  app.spec.syncPolicy = structuredClone(automaticPolicy);
+  return app;
+});
 const destination = { server: 'https://kubernetes.default.svc', namespace: 'stockroom' };
 const pointer = JSON.parse(fs.readFileSync(path.join(root, 'gitops/argocd/bootstrap.json'), 'utf8'));
 const yaml = file => JSON.parse(execFileSync('ruby', [
@@ -62,11 +79,16 @@ function fixture() {
   git('-c', 'init.templateDir=', 'init', '--quiet');
   for (const service of services) {
     fs.mkdirSync(path.join(checkout, 'helm', service), { recursive: true });
-    fs.writeFileSync(path.join(checkout, 'helm', service, 'values.yaml'), 'service:\n  type: ClusterIP\n');
+    for (const value of valueFiles(service)) {
+      const file = path.resolve(checkout, 'helm', service, value);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'service:\n  type: ClusterIP\n');
+    }
   }
   git('add', '.');
   git('commit', '--quiet', '-m', 'Offline chart fixture');
   const chartRevision = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/gitops-dev', chartRevision);
   const apps = services.map(service => ({
     apiVersion: 'argoproj.io/v1alpha1',
     kind: 'Application',
@@ -75,7 +97,7 @@ function fixture() {
       project: 'stockroom', destination: { ...destination },
       source: {
         repoURL, targetRevision: chartRevision, path: `helm/${service}`,
-        helm: { releaseName: service, skipTests: true, valueFiles: ['values.yaml'] }
+        helm: { releaseName: service, skipTests: true, valueFiles: valueFiles(service) }
       }
     }
   }));
@@ -100,8 +122,105 @@ function fixture() {
       JSON.stringify({ ...pointer, revision, ...override }));
     return spawnSync('ruby', [script, checkout], { encoding: 'utf8' });
   };
-  return { directory, checkout, apps, render, commit, script };
+  return { directory, checkout, apps, render, commit, script, git };
 }
+
+test('automatic importer preserves literal gitops-dev and exact non-pruning self-heal policy', () => {
+  const context = fixture();
+  try {
+    const apps = automaticApps(context.apps);
+    const result = context.render(apps);
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(JSON.parse(result.stdout).items, apps);
+    fs.writeFileSync(path.join(context.checkout, 'helm/values/aks/images/catalog.yaml'), 'dirty: true');
+    const again = spawnSync('ruby', [context.script, context.checkout], { encoding: 'utf8' });
+    assert.equal(again.status, 0, again.stderr);
+    assert.deepEqual(JSON.parse(again.stdout).items, apps);
+    context.git('update-ref', '-d', 'refs/remotes/origin/gitops-dev');
+    context.git('branch', 'gitops-dev');
+    context.git('tag', 'gitops-dev');
+    const missing = context.render(apps);
+    assert.equal(missing.status, 1, missing.stderr);
+    assert.equal(missing.stdout, '');
+    assert.match(missing.stderr, /refs\/remotes\/origin\/gitops-dev/);
+  } finally {
+    fs.rmSync(context.directory, { recursive: true });
+  }
+});
+
+test('automatic importer rejects alternate refs, policy variations and privilege expansion', () => {
+  const context = fixture();
+  try {
+    for (const mutate of [
+      ...['main', 'HEAD', 'dev', 'refs/heads/gitops-dev', 'v1.0.0',
+        context.apps[0].spec.source.targetRevision].map(ref => app => {
+        app.spec.source.targetRevision = ref;
+      }),
+      app => { delete app.spec.syncPolicy; },
+      app => { delete app.spec.syncPolicy.automated; },
+      app => { app.spec.syncPolicy.automated = {}; },
+      app => { delete app.spec.syncPolicy.automated.enabled; },
+      app => { app.spec.syncPolicy.automated.enabled = false; },
+      app => { app.spec.syncPolicy.automated.enabled = 'true'; },
+      app => { app.spec.syncPolicy.automated.prune = true; },
+      app => { delete app.spec.syncPolicy.automated.prune; },
+      app => { app.spec.syncPolicy.automated.selfHeal = false; },
+      app => { delete app.spec.syncPolicy.automated.selfHeal; },
+      app => { app.spec.syncPolicy.automated.allowEmpty = true; },
+      ...['Force=true', 'Replace=true', 'CreateNamespace=true', 'Prune=true'].map(option => app => {
+        app.spec.syncPolicy.syncOptions.push(option);
+      }),
+      app => { app.spec.syncPolicy.syncOptions = []; },
+      app => { app.metadata.finalizers = ['resources-finalizer.argocd.argoproj.io']; },
+      app => { app.spec.project = 'default'; },
+      app => { app.spec.destination.namespace = 'argocd'; },
+      app => { app.spec.destination.server = 'https://other.example.invalid'; },
+      app => { app.spec.source.path = 'gitops/dev'; },
+      app => { app.spec.sources = [app.spec.source]; },
+      app => { app.spec.source.plugin = { name: 'untrusted' }; },
+      app => { app.spec.source.helm.valueFiles.reverse(); }
+    ]) {
+      const apps = automaticApps(context.apps);
+      mutate(apps[3]);
+      const result = context.render(apps);
+      assert.equal(result.status, 1, JSON.stringify(apps[3]));
+      assert.equal(result.stdout, '');
+      assert.match(result.stderr, /Bootstrap refused:/);
+    }
+    context.git('rm', 'helm/values/aks/images/frontend.yaml');
+    context.git('commit', '--quiet', '-m', 'Incomplete deployment snapshot');
+    context.git('update-ref', 'refs/remotes/origin/gitops-dev', context.git('rev-parse', 'HEAD'));
+    const incomplete = context.render(automaticApps(context.apps));
+    assert.equal(incomplete.status, 1);
+    assert.equal(incomplete.stdout, '');
+    assert.match(incomplete.stderr, /git cat-file failed/);
+  } finally {
+    fs.rmSync(context.directory, { recursive: true });
+  }
+});
+
+test('committed companion definitions interoperate with the automatic importer fixture',
+  { skip: !process.env.APP_DEFINITIONS_CHECKOUT && 'set APP_DEFINITIONS_CHECKOUT and APP_DEFINITIONS_REVISION' }, () => {
+    assert.match(process.env.APP_DEFINITIONS_REVISION || '', /^[0-9a-f]{40}$/);
+    const context = fixture();
+    try {
+      const apps = services.map(service => JSON.parse(execFileSync('ruby', ['-ryaml', '-rjson', '-e',
+        'puts JSON.generate(YAML.safe_load(STDIN.read, aliases: false))'], {
+        input: execFileSync('git', ['-C', process.env.APP_DEFINITIONS_CHECKOUT, 'show',
+          `${process.env.APP_DEFINITIONS_REVISION}:gitops/dev/${service}.yaml`], { encoding: 'utf8' }),
+        encoding: 'utf8'
+      })));
+      const result = context.render(apps);
+      assert.equal(result.status, 0, result.stderr);
+      assert.deepEqual(JSON.parse(result.stdout).items, apps);
+      for (const app of apps) {
+        assert.equal(app.spec.source.targetRevision, 'gitops-dev');
+        assert.deepEqual(app.spec.syncPolicy, automaticPolicy);
+      }
+    } finally {
+      fs.rmSync(context.directory, { recursive: true });
+    }
+  });
 
 test('manual importer emits only four validated apps at pinned commits and ignores dirty working files', () => {
   const context = fixture();
