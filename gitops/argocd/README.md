@@ -380,9 +380,12 @@ In automatic mode, prefer a reviewed main revert followed by validated
 publication (which rebuilds images). To reuse retained immutable images, follow
 the application runbook for a reviewed fast-forward rollback commit restoring
 the complete prior `helm/` snapshot/four-image set and recording rollback mode
-while retaining the last automatic publication watermark in `.gitops-release.json`.
-That barrier makes same/older source publishers superseded no-ops; only a
-strictly newer main source resumes automatic publication. Preserve full ancestry
+while retaining the last automatic publication identity in `.gitops-release.json`.
+Record the restored four actual image refs and set `blockedThroughSourceSha` to
+the freshly fetched current-main SHA. That barrier makes every publisher at or
+before that main commit a superseded no-op, including in-flight sources newer
+than the last promotion. Only a strictly descendant main source resumes automatic
+publication. Preserve full ancestry
 and publisher stale-run/CAS safeguards; do not bypass them with an ad-hoc branch
 reset, edit only one image or force-push. Argo then reconciles the new branch tip,
 without re-importing unchanged Applications. This is not atomic all-service
