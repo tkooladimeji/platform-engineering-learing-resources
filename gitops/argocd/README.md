@@ -11,7 +11,7 @@ Nothing runs on merge, connects to Azure, changes credentials or takes over work
 | `version.env` | Exact community argo-helm chart 10.20.2, Argo CD v3.6.3 and chart archive SHA-256 |
 | `values.yaml` | Single-replica dev installation, TLS, private ClusterIP UI, bounded resources, ApplicationSet scaled to zero, Dex/notifications disabled |
 | `projects.yaml` | Deny-all default project and Stockroom-only workload project |
-| `bootstrap.json` | Manual pointer to a reviewed application-repository commit; deliberately unresolved today |
+| `bootstrap.json` | Manual pointer to the merged application-definition commit; does not create or sync Applications |
 | `../../scripts/render-stockroom-bootstrap.rb` | Read-only importer that validates four app-owned Applications and emits a reviewable JSON List |
 
 The version pins were checked against the official chart release and Argo CD
@@ -31,8 +31,14 @@ Resources repository `tkooladimeji/platform-engineering-learing-resources` owns
 the Argo CD Helm release, version, settings, AppProjects and bootstrap approval.
 Application repository `tkooladimeji/platform-engineering-learning` owns the four
 service Helm charts, environment values, approved immutable image versions and
-future `gitops/dev/{catalog,inventory,gateway,frontend}.yaml` Applications.
-**That GitOps directory is pending; this is not ready to sync.**
+`gitops/dev/{catalog,inventory,gateway,frontend}.yaml` Applications, merged in
+[application PR #7](https://github.com/tkooladimeji/platform-engineering-learning/pull/7).
+`bootstrap.json` selects that merged definition commit,
+`72644ce52016bbf1e09ea97a893f1d77f0f5514c`. All four Applications retain chart
+revision `9eec14d0142abcf800b9fb9355fb2b59849958f0`, an ancestor of the merge,
+including the app-owned immutable image values.
+**The definitions are available for offline rendering; live installation,
+Application creation and the single-writer handoff are not implied or authorized.**
 
 Azure Terraform remains in `deployments/platform`, with the existing
 `platform.tfstate` backend, Azure-only providers and PR-comment workflow.
@@ -208,32 +214,38 @@ exact HTTPS URL, and retain project-scoped credentials. See
 [private repositories](https://argo-cd.readthedocs.io/en/stable/user-guide/private-repositories/).
 Neither method requires Argo ACR credentials, Azure OIDC changes or cloud roles.
 
-## Pending application onboarding and safe migration
+## Merged application definitions and safe migration
 
 **Keep the current verified-release Helm pipeline running until a separately
 approved ownership handoff.** Do not sync the same resources from two writers.
 No app-repository files or pipeline behavior are changed here.
 
-1. In a later application change, add the four single-document Application files
-   under `gitops/dev`. Use names `stockroom-catalog`, `stockroom-inventory`,
+1. Application PR #7 has added the four single-document Application files
+   under `gitops/dev`. They use names `stockroom-catalog`, `stockroom-inventory`,
    `stockroom-gateway`, `stockroom-frontend`, namespace `argocd`, project
    `stockroom`, and destination server `https://kubernetes.default.svc` /
    namespace `stockroom`. Each source uses the exact approved Git URL and
    `helm/{service}`, `helm.releaseName: {service}`, `helm.skipTests: true`, and
-   explicit ordered `helm.valueFiles`. Omit syncPolicy or use only
+   explicit ordered `helm.valueFiles`. Their only sync policy is
    `syncOptions: [FailOnSharedResource=true]`. No finalizers or automated sync.
-2. Move the approved immutable ACR repository/tag selections into app-owned
-   environment values. Preserve the existing value-file precedence, chart
-   release names, selectors and resource names (including `stockroom-gateway`).
+   Preserve this contract in future updates.
+2. The pinned chart commit includes immutable ACR repository/tag selections in
+   `helm/values/aks/images/{service}.yaml`, applied last in each value-file list.
+   Before handoff, compare those selections with the actual deployed release;
+   this offline verification does not establish current live image versions.
+   Preserve the existing value-file precedence, chart release names, selectors
+   and resource names (including `stockroom-gateway`).
    Disable Helm test Pods; do not enable ingress, autoscaling or service-account
    creation. The Cosmos key remains an existing Secret reference. Chart
    `targetRevision` is a reviewed 40-character commit containing charts/values;
    it need not be the commit containing the Application definitions (avoid a
    self-referencing commit). Document how future verified publications become
    reviewed Git image-version changes; Argo does not select images from ACR.
-3. Merge/review that app work first. Fetch that repository using existing local
-   Git credentials. Update only `bootstrap.json.revision` to the reviewed
-   Application-definition commit in a resources change. The importer reads Git
+3. The application-definition merge and its chart ancestor are now pinned.
+   Fetch both into a trusted local application checkout using existing Git
+   credentials before running the importer (a shallow checkout may lack the
+   chart ancestor). For future updates, change `bootstrap.json.revision` only
+   after the new definition commit is reviewed. The importer reads Git
    blobs at the pinned revisions, not dirty files or scripts from the checkout.
    Render and review outside both repos:
 
@@ -244,9 +256,10 @@ No app-repository files or pipeline behavior are changed here.
    cat "$BOOTSTRAP_OUTPUT"
    ```
 
-   The unresolved pointer or missing path fails closed today. Do not replace it
-   with `main`, `HEAD` or an invented SHA. Review all four source commits,
-   value-file order, approved images and chart renders; the importer constrains
+   A missing commit/path or an unconfigured/floating revision fails closed.
+   Do not replace either pin with `main`, `HEAD` or an invented SHA.
+   Review all four source commits, value-file order, approved images and chart
+   renders; the importer constrains
    Application envelopes, not arbitrary Helm template behavior. Commit-pin
    updates also require re-import; app-repo pushes alone cannot update these
    Application objects or their project/destination.
@@ -321,11 +334,12 @@ monitor memory/OOM events and tune from measurements. No worker autoscaling,
 public ingress/LB, public IP, Azure role, disk or Cosmos capacity is added here.
 The existing AKS nodes, runner VM, load balancer, ACR and Cosmos costs remain.
 
-Remaining prerequisites are a compatible live AKS version/capacity, approved
-manual platform installation, private Git credentials, initial admin rotation,
-the app-owned GitOps files and immutable image values, a reviewed bootstrap
-commit, and a separately approved single-writer migration. None are claimed done
-by the presence of these files.
+The app-owned GitOps files, immutable image values and bootstrap commit are now
+present and verified offline. Remaining prerequisites are a compatible live AKS
+version/capacity, approved manual platform installation, private Git credentials,
+initial admin rotation, explicit approval to create the manual Applications,
+live diff/image-version checks and a separately approved single-writer migration.
+None of those live prerequisites are claimed done by the presence of these files.
 
 ## References
 

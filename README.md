@@ -40,9 +40,10 @@ reviewed infrastructure, bootstraps/registers the runner and configures the app.
 The [Argo CD README](gitops/argocd/README.md) explains the pinned, private dev
 installation, restricted Stockroom project and manual bootstrap pointer. These
 resources are deliberately separate from Azure Terraform and its state/workflows.
-The application repository will own its four Applications, charts, environment
-values and approved image versions. Application onboarding and the explicit Helm
-pipeline ownership handoff are still pending; nothing here installs Argo CD,
+The application repository owns its four Applications, charts, environment values
+and approved image versions. The bootstrap pointer selects its merged GitOps
+definitions; manual platform installation, Application creation and the explicit
+Helm pipeline ownership handoff are still pending. Nothing here installs Argo CD,
 syncs workloads or disables the existing delivery pipeline automatically.
 
 ## Security

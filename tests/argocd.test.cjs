@@ -37,16 +37,18 @@ test('workload project permits only the application repository and current names
   assert.deepEqual(restricted.namespaceResourceBlacklist, [{ group: '*', kind: '*' }]);
 });
 
-test('unconfigured bootstrap fails before reading app files and cannot install or sync anything', () => {
-  assert.deepEqual(pointer, {
-    repoURL, revision: 'REPLACE_WITH_REVIEWED_40_CHARACTER_COMMIT_SHA',
-    path: 'gitops/dev', services
-  });
-  const result = spawnSync('ruby', [path.join(root, 'scripts/render-stockroom-bootstrap.rb'), root],
-    { encoding: 'utf8' });
-  assert.equal(result.status, 1);
-  assert.equal(result.stdout, '');
-  assert.match(result.stderr, /set the reviewed full commit SHA/);
+test('unconfigured or floating bootstrap revisions fail before reading app files', () => {
+  const context = fixture();
+  try {
+    for (const revision of ['REPLACE_WITH_REVIEWED_40_CHARACTER_COMMIT_SHA', 'main', 'HEAD', 'a'.repeat(39)]) {
+      const result = context.render(context.apps, { revision });
+      assert.equal(result.status, 1, revision);
+      assert.equal(result.stdout, '');
+      assert.match(result.stderr, /set the reviewed full commit SHA/);
+    }
+  } finally {
+    fs.rmSync(context.directory, { recursive: true });
+  }
 });
 
 function fixture() {
