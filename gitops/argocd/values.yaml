@@ -1,0 +1,69 @@
+crds:
+  install: true
+  keep: true
+
+configs:
+  cm:
+    admin.enabled: true
+    users.anonymous.enabled: false
+    exec.enabled: false
+    application.resourceTrackingMethod: annotation
+    application.instanceLabelKey: argocd.argoproj.io/instance
+  params:
+    server.insecure: false
+    application.namespaces: ""
+  rbac:
+    policy.default: role:authenticated
+    policy.csv: ""
+
+server:
+  replicas: 1
+  service:
+    type: ClusterIP
+  ingress:
+    enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+controller:
+  replicas: 1
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+repoServer:
+  replicas: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+redis:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 256Mi
+
+redis-ha:
+  enabled: false
+dex:
+  enabled: false
+applicationSet:
+  replicas: 0
+notifications:
+  enabled: false
