@@ -41,14 +41,14 @@ The [Argo CD README](gitops/argocd/README.md) explains the pinned, private dev
 installation, restricted Stockroom project and manual bootstrap pointer. These
 resources are deliberately separate from Azure Terraform and its state/workflows.
 The application repository owns its four Applications, charts, environment values
-and approved image versions. The unchanged bootstrap pointer still selects the
-merged pinned/manual definitions. The importer also accepts the exact
-`gitops-dev` non-pruning self-heal policy for a future approved cutover: application
-publication then updates that branch and Argo deploys automatically. The runbook
-covers disabling/draining direct writers, initializing the branch and reviewing
-the eventual definition merge SHA before a one-time repin/import. Repository
-files cannot establish live readiness. This resources change itself does not
-install Argo CD, sync workloads or change live delivery settings.
+and approved image versions. The bootstrap pointer selects the merged automatic
+definitions from application PR #8. They track `gitops-dev` with automatic sync,
+self-healing and pruning off: application publication updates that branch and,
+after cutover, Argo deploys automatically. The runbook covers disabling/draining
+direct writers, reviewing the branch and definition merge SHA, and the one-time
+import. Applying that output enables automatic reconciliation immediately.
+Repository files cannot establish live readiness. This resources change itself
+does not install Argo CD, sync workloads or change live delivery settings.
 
 ## Security
 

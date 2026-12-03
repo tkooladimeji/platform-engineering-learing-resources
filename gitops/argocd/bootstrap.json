@@ -1,6 +1,6 @@
 {
   "repoURL": "ssh://git@github.com/tkooladimeji/platform-engineering-learning.git",
-  "revision": "72644ce52016bbf1e09ea97a893f1d77f0f5514c",
+  "revision": "60518a11f132dba41374b7021db5a08fe9557006",
   "path": "gitops/dev",
   "services": ["catalog", "inventory", "gateway", "frontend"]
 }
