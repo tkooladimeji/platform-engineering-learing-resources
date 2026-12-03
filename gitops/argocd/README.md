@@ -21,7 +21,7 @@ Merge application PR
 | `version.env` | Exact community argo-helm chart 10.20.2, Argo CD v3.6.3 and chart archive SHA-256 |
 | `values.yaml` | Single-replica dev installation, TLS, private ClusterIP UI, bounded resources, ApplicationSet scaled to zero, Dex/notifications disabled |
 | `projects.yaml` | Deny-all default project and Stockroom-only workload project |
-| `bootstrap.json` | Reviewed immutable application-definition pointer; currently retains the legacy manual definitions |
+| `bootstrap.json` | Reviewed immutable application-definition pointer selecting the automatic `gitops-dev` definitions |
 | `../../scripts/render-stockroom-bootstrap.rb` | Read-only importer that validates four app-owned Applications and emits a reviewable JSON List |
 
 The version pins were checked against the official chart release and Argo CD
@@ -41,18 +41,21 @@ Resources repository `tkooladimeji/platform-engineering-learing-resources` owns
 the Argo CD Helm release, version, settings, AppProjects and bootstrap approval.
 Application repository `tkooladimeji/platform-engineering-learning` owns the four
 service Helm charts, environment values, approved immutable image versions and
-`gitops/dev/{catalog,inventory,gateway,frontend}.yaml` Applications, merged in
-[application PR #7](https://github.com/tkooladimeji/platform-engineering-learning/pull/7).
+`gitops/dev/{catalog,inventory,gateway,frontend}.yaml` Applications. The automatic
+definitions merged in
+[application PR #8](https://github.com/tkooladimeji/platform-engineering-learning/pull/8).
 `bootstrap.json` selects that merged definition commit,
-`72644ce52016bbf1e09ea97a893f1d77f0f5514c`. All four Applications retain chart
-revision `9eec14d0142abcf800b9fb9355fb2b59849958f0`, an ancestor of the merge,
-including the app-owned immutable image values.
-That existing pointer is deliberately unchanged and still imports pinned/manual
-Applications. The companion automatic definitions are not yet selected here;
-do not invent their eventual merge SHA or mistake this validator change for an
-automatic cutover. The operator reports an installed, working manual setup;
-this repository cannot verify current live Applications, settings or ownership.
-No live changes are implied or authorized by these files.
+`60518a11f132dba41374b7021db5a08fe9557006`. All four Applications track the
+literal `gitops-dev` branch with automatic sync, self-healing and pruning off.
+The branch contains the publisher's Helm snapshot and immutable image values.
+The definition pin remains immutable; routine publications advance the branch
+without requiring this pointer to change.
+
+Updating or merging this pointer does not alter live Applications. Applying
+the importer output is the separately approved cutover and enables automatic
+reconciliation immediately. This repository cannot verify current live
+Applications, settings or ownership. No live changes are implied or authorized
+by these files.
 
 Azure Terraform remains in `deployments/platform`, with the existing
 `platform.tfstate` backend, Azure-only providers and PR-comment workflow.
@@ -316,8 +319,8 @@ drain queued/running jobs**. Do not let two systems reconcile the same resources
    ```
 
    Ensure the reviewed definition commit is present (shallow history may omit
-   it). Do not use an unmerged revision or invent a SHA. The existing pointer
-   still needs its historical chart ancestor and does not need `gitops-dev`.
+   it). Do not use an unmerged revision or invent a SHA. The current automatic
+   pointer requires the explicitly fetched `origin/gitops-dev` snapshot.
    The importer reads committed blobs, never dirty files or checkout scripts.
    Branch checks describe the fetched snapshot only; review freshness and
    publisher activity again immediately before applying.
@@ -419,11 +422,10 @@ monitor memory/OOM events and tune from measurements. No worker autoscaling,
 public ingress/LB, public IP, Azure role, disk or Cosmos capacity is added here.
 The existing AKS nodes, runner VM, load balancer, ACR and Cosmos costs remain.
 
-The current pointer remains the working legacy manual baseline, not evidence of
-automatic readiness. Automatic cutover still requires merged companion code,
-disabled/drained direct writers, an initialized and verified deployment branch,
-the reviewed definition merge SHA repinned here, and explicit import approval
-with live diff/health checks. Existing installation, credentials, admin rotation,
+The current pointer selects the merged automatic definitions, not evidence of
+live automatic readiness. Automatic cutover still requires disabled/drained
+direct writers, an initialized and verified deployment branch, and explicit
+import approval with live diff/health checks. Existing installation, credentials, admin rotation,
 AKS compatibility/capacity and workload ownership must be verified by the operator,
 not inferred from repository files. No live settings, branch protections,
 credentials, API allowlists or cloud resources are changed by this work.
