@@ -35,6 +35,13 @@ registration. Required SSH public-key/administrator-IP placeholders deliberately
 block planning until filled. Nothing is operational until the user applies the
 reviewed infrastructure, bootstraps/registers the runner and configures the app.
 
+For breaks between testing sessions, use the manual
+[Azure dev suspend/resume workflows](docs/azure-compute-lifecycle.md).
+They stop/start AKS and deallocate/start the runner VM without deleting Cosmos
+data, container images or cluster configuration. Retained resources still cost
+money; resume checks Azure compute state, with laptop readiness checks before
+port-forwarding.
+
 ## Argo CD GitOps platform
 
 The [Argo CD README](gitops/argocd/README.md) explains the pinned, private dev

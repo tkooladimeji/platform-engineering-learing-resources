@@ -1,0 +1,65 @@
+name: Suspend Azure dev
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: "Type suspend dev to stop AKS and deallocate the runner VM"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  suspend:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      issues: read
+      id-token: write
+    concurrency:
+      group: terraform-platform
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Authorize main-only suspension and load dev targets
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+        with:
+          script: |
+            const lifecycle = require('./.github/scripts/azure-compute.cjs');
+            await lifecycle.authorize({ github, context, operation: 'suspend' });
+            lifecycle.exportConfiguration(core);
+
+      - name: Sign in with the existing platform OIDC identity
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3
+        with:
+          client-id: ${{ env.ARM_CLIENT_ID }}
+          tenant-id: ${{ env.ARM_TENANT_ID }}
+          subscription-id: ${{ env.ARM_SUBSCRIPTION_ID }}
+
+      - name: Recheck platform reservation before stopping compute
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+        with:
+          script: |
+            await require('./.github/scripts/azure-compute.cjs').authorize({
+              github, context, operation: 'suspend'
+            });
+
+      - name: Stop AKS and deallocate runner; verify both power states
+        run: node .github/scripts/azure-compute.cjs suspend
+
+      - name: Report partial completion or failure
+        if: failure() || cancelled()
+        run: |
+          echo 'Suspension did not finish successfully. Inspect the last completed step and Azure power states before retrying. No automatic rollback is attempted.' >> "$GITHUB_STEP_SUMMARY"
