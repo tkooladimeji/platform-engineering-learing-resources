@@ -35,6 +35,39 @@ registration. Required SSH public-key/administrator-IP placeholders deliberately
 block planning until filled. Nothing is operational until the user applies the
 reviewed infrastructure, bootstraps/registers the runner and configures the app.
 
+## Stop and restart dev between testing sessions
+
+After these workflows are merged into `main`, use this repository's **Actions**
+tab. Both workflows are manual; merging does not stop or start anything.
+
+| What you want | Workflow | Required confirmation |
+| --- | --- | --- |
+| Stop compute to reduce costs | **Suspend Azure dev** | Select `main`, type `suspend dev`, then run |
+| Restart for testing | **Resume Azure dev** | Select `main`, type `resume dev`, confirm the shutdown cooldown, then run |
+
+Before suspending, finish infrastructure changes and application releases.
+Suspension stops AKS and deallocates the runner VM. Wait for success, then allow
+**at least 30 minutes after shutdown completes** before running Resume.
+
+After Resume succeeds, allow Argo CD and workloads to recover. Follow the
+[readiness checks](docs/azure-compute-lifecycle.md#resume-and-test), then restart
+your frontend port-forward:
+
+```bash
+kubectl --context platform-engineering-aks-dev -n stockroom \
+  port-forward --address 127.0.0.1 service/frontend 18088:8080
+```
+
+Open <http://127.0.0.1:18088>. No bootstrap reimport or manual Argo sync is
+normally needed. If your public IP changed, AKS administrator access may need
+its existing `/32` allowlist update first.
+
+**Cosmos data, images and cluster configuration are retained, not deleted.
+Storage and networking can still incur charges.** Resume verifies Azure compute
+power states, not application readiness. The complete
+[suspend/resume runbook](docs/azure-compute-lifecycle.md) covers safeguards,
+remaining costs and recovery if a workflow only partially completes.
+
 ## Argo CD GitOps platform
 
 The [Argo CD README](gitops/argocd/README.md) explains the pinned, private dev
