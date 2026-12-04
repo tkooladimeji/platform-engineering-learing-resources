@@ -4,14 +4,24 @@
 
 This is the resources half of the Stockroom GitOps setup, **not an installation
 or an application migration**. The existing AKS/ACR deployment is the prerequisite.
-Nothing runs on merge, connects to Azure, changes credentials or takes over workloads.
+Merging this resources change does not connect to Azure, change credentials or
+take over workloads. After the separately approved cutover below, application
+publication **does** automatically deploy: the approval boundary has intentionally
+moved from each manual Argo sync to the application PR merge and trusted publisher.
+
+```text
+Merge application PR
+  -> Actions validates, builds and publishes immutable images
+  -> Actions commits the published image tags to gitops-dev
+  -> Argo CD detects the Git change and automatically syncs AKS
+```
 
 | File | Purpose |
 | --- | --- |
 | `version.env` | Exact community argo-helm chart 10.20.2, Argo CD v3.6.3 and chart archive SHA-256 |
 | `values.yaml` | Single-replica dev installation, TLS, private ClusterIP UI, bounded resources, ApplicationSet scaled to zero, Dex/notifications disabled |
 | `projects.yaml` | Deny-all default project and Stockroom-only workload project |
-| `bootstrap.json` | Manual pointer to the merged application-definition commit; does not create or sync Applications |
+| `bootstrap.json` | Reviewed immutable application-definition pointer selecting the automatic `gitops-dev` definitions |
 | `../../scripts/render-stockroom-bootstrap.rb` | Read-only importer that validates four app-owned Applications and emits a reviewable JSON List |
 
 The version pins were checked against the official chart release and Argo CD
@@ -31,14 +41,21 @@ Resources repository `tkooladimeji/platform-engineering-learing-resources` owns
 the Argo CD Helm release, version, settings, AppProjects and bootstrap approval.
 Application repository `tkooladimeji/platform-engineering-learning` owns the four
 service Helm charts, environment values, approved immutable image versions and
-`gitops/dev/{catalog,inventory,gateway,frontend}.yaml` Applications, merged in
-[application PR #7](https://github.com/tkooladimeji/platform-engineering-learning/pull/7).
+`gitops/dev/{catalog,inventory,gateway,frontend}.yaml` Applications. The automatic
+definitions merged in
+[application PR #8](https://github.com/tkooladimeji/platform-engineering-learning/pull/8).
 `bootstrap.json` selects that merged definition commit,
-`72644ce52016bbf1e09ea97a893f1d77f0f5514c`. All four Applications retain chart
-revision `9eec14d0142abcf800b9fb9355fb2b59849958f0`, an ancestor of the merge,
-including the app-owned immutable image values.
-**The definitions are available for offline rendering; live installation,
-Application creation and the single-writer handoff are not implied or authorized.**
+`60518a11f132dba41374b7021db5a08fe9557006`. All four Applications track the
+literal `gitops-dev` branch with automatic sync, self-healing and pruning off.
+The branch contains the publisher's Helm snapshot and immutable image values.
+The definition pin remains immutable; routine publications advance the branch
+without requiring this pointer to change.
+
+Updating or merging this pointer does not alter live Applications. Applying
+the importer output is the separately approved cutover and enables automatic
+reconciliation immediately. This repository cannot verify current live
+Applications, settings or ownership. No live changes are implied or authorized
+by these files.
 
 Azure Terraform remains in `deployments/platform`, with the existing
 `platform.tfstate` backend, Azure-only providers and PR-comment workflow.
@@ -60,10 +77,41 @@ importer and reviews its output before applying just four Application objects.
 The importer accepts only `stockroom-{service}` in `argocd`, project `stockroom`,
 the exact repository, `helm/{service}` chart path and in-cluster `stockroom`
 destination. It rejects extra documents, parent manifests, alternate projects,
-multiple sources, plugins, metadata annotations/finalizers, operation requests,
-automatic sync and destructive sync options. Child chart revisions must also be
-full commit SHAs; values must be explicit, existing files inside that repository.
-Only `FailOnSharedResource=true` is added to the manual sync policy.
+multiple sources, plugins, metadata annotations/finalizers, operation requests
+and destructive sync options. Exactly two source/policy combinations are accepted:
+
+| Mode | `source.targetRevision` | `syncPolicy` |
+| --- | --- | --- |
+| Legacy migration | Existing full 40-character commit SHA | Omitted or only `syncOptions: [FailOnSharedResource=true]`; importer adds that option |
+| Automatic | Literal `gitops-dev` only | Exactly the policy below, including all three explicit booleans |
+
+```yaml
+syncPolicy:
+  automated:
+    enabled: true
+    prune: false
+    selfHeal: true
+  syncOptions:
+    - FailOnSharedResource=true
+```
+
+No other branch, tag or floating ref is accepted. Automatic policy with a pinned
+SHA and manual policy with `gitops-dev` are both rejected. `enabled: true` makes
+auto-sync explicit; `selfHeal: true` reconciles live drift; `prune: false` does
+not automatically delete removed resources. It is not a blanket deletion
+prohibition: privileged manual pruning and malicious chart changes remain risks.
+`allowEmpty`, namespace creation, force/replace and other options are rejected.
+
+Value-file order is fixed: catalog/inventory use `../values/backend.yaml`,
+`../values/{service}.yaml`, `../values/aks/backend.yaml`,
+`../values/aks/cosmos.yaml`, then `../values/aks/images/{service}.yaml`.
+Gateway uses the same order **without cosmos**; frontend uses
+`../values/frontend.yaml`, `../values/aks/frontend.yaml`, then its image file.
+All must be local existing Git blobs. Manual mode checks the pinned chart commit;
+automatic mode resolves explicitly fetched `refs/remotes/origin/gitops-dev`
+once to a commit for those checks, but **emits `targetRevision: gitops-dev`**,
+not that commit. Missing deployment branch fails closed. It does not fetch,
+create a branch, verify publication provenance, or prove that a snapshot is current.
 It never calls kubectl or writes to either checkout.
 
 The Stockroom project allows **Deployment and Service only**, matching current
@@ -112,6 +160,17 @@ ARGOCD_RENDERED="$WORK/argocd.yaml" node --test tests/argocd.test.cjs
 The rendered-output test is mandatory for a version/values change; it checks
 the actual chart output, not just values keys. Without `ARGOCD_RENDERED`, that
 one test is explicitly skipped and the project/importer tests still run.
+To check committed companion automatic definitions against the same importer
+contract using an offline deployment-values fixture (not a live branch):
+
+```bash
+APP_DEFINITIONS_CHECKOUT='/absolute/path/to/application-checkout' \
+APP_DEFINITIONS_REVISION='REPLACE_WITH_REVIEWED_FULL_AUTOMATIC_DEFINITION_COMMIT' \
+  node --test tests/argocd.test.cjs
+```
+
+Without those variables the companion interoperability case is explicitly
+skipped. It does not update `bootstrap.json`, fetch or prove publication readiness.
 Rendered files and downloaded archives stay outside Git. Keep this scratch
 directory only for the review/install session; remove its specific files when done.
 
@@ -213,70 +272,82 @@ both `sourceRepos` and `bootstrap.json.repoURL` plus the child sources to the sa
 exact HTTPS URL, and retain project-scoped credentials. See
 [private repositories](https://argo-cd.readthedocs.io/en/stable/user-guide/private-repositories/).
 Neither method requires Argo ACR credentials, Azure OIDC changes or cloud roles.
+Argo's read-only Git credential is independent of the publisher's narrowly scoped
+Git write credential. Do not grant the Argo key write access to enable publication;
+CI needs no AKS access or Argo API token for this flow.
 
-## Merged application definitions and safe migration
+## One-time automatic cutover (future operator action)
 
-**Keep the current verified-release Helm pipeline running until a separately
-approved ownership handoff.** Do not sync the same resources from two writers.
-No app-repository files or pipeline behavior are changed here.
+The application repository owns the publisher, four definitions and its cutover
+runbook. This repository owns only their import contract and reviewed pointer.
+Code can retire direct writers but **cannot verify live workflow settings or
+drain queued/running jobs**. Do not let two systems reconcile the same resources.
 
-1. Application PR #7 has added the four single-document Application files
-   under `gitops/dev`. They use names `stockroom-catalog`, `stockroom-inventory`,
-   `stockroom-gateway`, `stockroom-frontend`, namespace `argocd`, project
-   `stockroom`, and destination server `https://kubernetes.default.svc` /
-   namespace `stockroom`. Each source uses the exact approved Git URL and
-   `helm/{service}`, `helm.releaseName: {service}`, `helm.skipTests: true`, and
-   explicit ordered `helm.valueFiles`. Their only sync policy is
-   `syncOptions: [FailOnSharedResource=true]`. No finalizers or automated sync.
-   Preserve this contract in future updates.
-2. The pinned chart commit includes immutable ACR repository/tag selections in
-   `helm/values/aks/images/{service}.yaml`, applied last in each value-file list.
-   Before handoff, compare those selections with the actual deployed release;
-   this offline verification does not establish current live image versions.
-   Preserve the existing value-file precedence, chart release names, selectors
-   and resource names (including `stockroom-gateway`).
-   Disable Helm test Pods; do not enable ingress, autoscaling or service-account
-   creation. The Cosmos key remains an existing Secret reference. Chart
-   `targetRevision` is a reviewed 40-character commit containing charts/values;
-   it need not be the commit containing the Application definitions (avoid a
-   self-referencing commit). Document how future verified publications become
-   reviewed Git image-version changes; Argo does not select images from ACR.
-3. The application-definition merge and its chart ancestor are now pinned.
-   Fetch both into a trusted local application checkout using existing Git
-   credentials before running the importer (a shallow checkout may lack the
-   chart ancestor). For future updates, change `bootstrap.json.revision` only
-   after the new definition commit is reviewed. The importer reads Git
-   blobs at the pinned revisions, not dirty files or scripts from the checkout.
-   Render and review outside both repos:
+1. Review and merge both repository changes through their normal review paths.
+   The application definitions must retain the four fixed names, namespace,
+   project, destination, repository, chart paths, Helm release names,
+   `skipTests: true` and value-file order above, with the exact automatic policy.
+   Keep the existing manual Applications pinned while preparing the branch;
+   merging definitions alone does not update live Application objects.
+2. Before enabling automatic reconciliation, explicitly disable all old direct
+   Helm deployment **and rollback** writers, including dispatchable historic
+   workflows, and drain queued/running jobs. Record the current deployed
+   release/images and verify there is no remaining writer. Do not re-enable a
+   retired writer as a recovery shortcut. If the manual migration has not
+   happened yet, complete the same ownership checks before adoption.
+3. Use the approved application publisher to initialize `gitops-dev` in the
+   **same application repository**, from a validated main release. Its contents
+   are the exact Helm snapshot plus `.gitops-release.json` provenance, not
+   workflows, scripts or Application definitions. Verify the four immutable
+   published image selections and provenance using the application runbook.
+   No `latest` tags, force-pushes, Azure access or Argo API deployment are needed.
+   Do not enable automatic Applications before this branch exists and is reviewed.
+4. Only after the automatic definitions have actually merged, review their
+   real full merge SHA and update `bootstrap.json.revision` through resources
+   review **once**. It remains an immutable approval of Application envelopes,
+   not a pointer to `main` or `gitops-dev`. Fetch the definition commit and the
+   deployment branch into a trusted application checkout using existing Git
+   read credentials:
 
    ```bash
    export APP_CHECKOUT='/absolute/path/to/platform-engineering-learning'
+   git -C "$APP_CHECKOUT" fetch origin main \
+     refs/heads/gitops-dev:refs/remotes/origin/gitops-dev
    BOOTSTRAP_OUTPUT="$WORK/stockroom-applications.json"
    ruby scripts/render-stockroom-bootstrap.rb "$APP_CHECKOUT" > "$BOOTSTRAP_OUTPUT"
    cat "$BOOTSTRAP_OUTPUT"
    ```
 
-   A missing commit/path or an unconfigured/floating revision fails closed.
-   Do not replace either pin with `main`, `HEAD` or an invented SHA.
-   Review all four source commits, value-file order, approved images and chart
-   renders; the importer constrains
-   Application envelopes, not arbitrary Helm template behavior. Commit-pin
-   updates also require re-import; app-repo pushes alone cannot update these
-   Application objects or their project/destination.
-4. With onboarding approval, apply that reviewed JSON List using explicit
-   `kubectl --context "$AKS_CONTEXT" apply -f "$BOOTSTRAP_OUTPUT"`. This creates
-   manual, unsynced Applications only. Inspect diffs in Argo without syncing.
-   An unexpected live Application with these names is a blocker: resolve its
-   ownership first; do not patch over pre-existing automation or finalizers.
-   Render against the actual AKS version, check all resources stay in stockroom,
-   and compare with the current Helm manifests/values and approved image tags.
-5. In a separate coordinated handoff, stop/disable the direct Helm deployment
-   writer **only after explicit approval**, drain in-flight/queued deployments,
-   record the deployed release and confirm diffs preserve current behavior.
-   Sync catalog, inventory, gateway, then frontend manually with pruning off;
-   wait for health after each and smoke-test inventory/catalog/Cosmos/gateway/UI.
-   Sync waves across independent Applications do not enforce this ordering.
-   Do not bulk-sync or pass `--prune`, `--force` or `--replace`.
+   Ensure the reviewed definition commit is present (shallow history may omit
+   it). Do not use an unmerged revision or invent a SHA. The current automatic
+   pointer requires the explicitly fetched `origin/gitops-dev` snapshot.
+   The importer reads committed blobs, never dirty files or checkout scripts.
+   Branch checks describe the fetched snapshot only; review freshness and
+   publisher activity again immediately before applying.
+5. Render/review all four branch charts against the actual AKS version and
+   compare live diffs, names, selectors, ordered values and immutable images.
+   Preserve ClusterIP Services, no ingress/autoscaling/service-account creation,
+   disabled Helm test Pods and existing Cosmos Secret references. The importer
+   validates envelopes and file existence, not chart behavior or live readiness.
+   Inspect existing Applications for unexpected ownership, policies, annotations
+   or finalizers; stop rather than blindly overwriting them.
+6. With explicit cutover approval, apply the reviewed List using
+   `kubectl --context "$AKS_CONTEXT" apply -f "$BOOTSTRAP_OUTPUT"`.
+   **This enables reconciliation immediately**, including for existing objects;
+   unlike the legacy pointer, it is not an unsynced manual staging step.
+   Verify all four live sources actually track `gitops-dev`, the exact policy,
+   diffs/health and catalog/inventory/Cosmos/gateway/UI smoke tests.
+
+After this handoff, each successful trusted publication advances `gitops-dev`
+and Argo automatically reconciles its charts/images. There is **no recurring
+resources-pointer change, Application re-import or manual sync per publication**.
+Application-envelope changes still require a separately reviewed definition
+commit, pointer update and import. Argo does not watch ACR for new tags.
+The branch publisher writes one four-image release set, but the four independent
+Applications reconcile independently: sync waves do not order them, deployment
+is not an atomic four-service transaction, and mixed versions can occur.
+Design releases for compatibility and investigate failed syncs; automatic sync
+does not guarantee unlimited retries or application health.
 
 Argo uses Helm only for rendering, not `helm upgrade --atomic --wait` transactions.
 Annotation tracking is selected so Argo does not rewrite Helm's instance label
@@ -284,8 +355,9 @@ and accidentally break Service selectors when Application and release names diff
 Existing Helm release history is not adopted as an Argo transaction or deleted.
 **Never `helm uninstall` an old application release during adoption**: it would
 delete live resources. `FailOnSharedResource` detects another Argo owner, not the
-existing Helm pipeline, so it is not a two-writer lock. Automatic sync, pruning
-and deletion finalizers remain separate, later decisions.
+existing Helm pipeline, so it is not a two-writer lock. Automatic sync is the
+approved target flow; pruning and deletion finalizers remain prohibited by this
+import contract. No live cutover is performed here.
 
 ### Operation, upgrades, rollback and removal
 
@@ -307,9 +379,25 @@ CRDs are installed/upgraded by this chart and retained on uninstall. Helm rollba
 does not guarantee CRD/data-schema compatibility; consult version-specific notes
 before any downgrade. Single replicas are a dev cost choice, not production HA.
 
-Application rollback is normally a reviewed Git revert to a previously approved
-immutable image/configuration, re-import if needed, then manual sync. Do not
-silently re-enable the Helm writer while Argo owns reconciliation. A return to
+In automatic mode, prefer a reviewed main revert followed by validated
+publication (which rebuilds images). To reuse retained immutable images, follow
+the application runbook for a reviewed fast-forward rollback commit restoring
+the complete prior `helm/` snapshot/four-image set and recording rollback mode
+while retaining the last automatic publication identity in `.gitops-release.json`.
+Record the restored four actual image refs and set `blockedThroughSourceSha` to
+the freshly fetched current-main SHA. That barrier makes every publisher at or
+before that main commit a superseded no-op, including in-flight sources newer
+than the last promotion. Only a strictly descendant main source resumes automatic
+publication. Preserve full ancestry
+and publisher stale-run/CAS safeguards; do not bypass them with an ad-hoc branch
+reset, edit only one image or force-push. Argo then reconciles the new branch tip,
+without re-importing unchanged Applications. This is not atomic all-service
+rollback. Argo's imperative rollback is unavailable with automated sync enabled;
+self-heal also undoes ad-hoc live changes. Emergency suspension needs explicit
+operator coordination and verified live policies, not a second writer.
+Legacy pinned/manual mode still requires a reviewed definition/pointer update,
+re-import and manual sync to change its source revision.
+Do not silently re-enable the Helm writer while Argo owns reconciliation. A return to
 Helm requires a separate handoff: stop Argo writes, remove Application objects
 non-cascading after verifying no finalizers, check rendered release state, then
 explicitly restore the single Helm writer. No automatic rollback is provided.
@@ -334,12 +422,13 @@ monitor memory/OOM events and tune from measurements. No worker autoscaling,
 public ingress/LB, public IP, Azure role, disk or Cosmos capacity is added here.
 The existing AKS nodes, runner VM, load balancer, ACR and Cosmos costs remain.
 
-The app-owned GitOps files, immutable image values and bootstrap commit are now
-present and verified offline. Remaining prerequisites are a compatible live AKS
-version/capacity, approved manual platform installation, private Git credentials,
-initial admin rotation, explicit approval to create the manual Applications,
-live diff/image-version checks and a separately approved single-writer migration.
-None of those live prerequisites are claimed done by the presence of these files.
+The current pointer selects the merged automatic definitions, not evidence of
+live automatic readiness. Automatic cutover still requires disabled/drained
+direct writers, an initialized and verified deployment branch, and explicit
+import approval with live diff/health checks. Existing installation, credentials, admin rotation,
+AKS compatibility/capacity and workload ownership must be verified by the operator,
+not inferred from repository files. No live settings, branch protections,
+credentials, API allowlists or cloud resources are changed by this work.
 
 ## References
 
@@ -351,3 +440,5 @@ None of those live prerequisites are claimed done by the presence of these files
 - [RBAC and minimum default permissions](https://argo-cd.readthedocs.io/en/stable/operator-manual/rbac/)
 - [Admin-only app-of-apps boundary](https://argo-cd.readthedocs.io/en/stable/operator-manual/cluster-bootstrapping/)
 - [Helm rendering and adoption](https://argo-cd.readthedocs.io/en/stable/user-guide/helm/)
+- [Automatic sync, self-heal, pruning and rollback semantics](https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/)
+- [Sync options and destructive force/replace semantics](https://argo-cd.readthedocs.io/en/stable/user-guide/sync-options/)
